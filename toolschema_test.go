@@ -2,6 +2,9 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
+	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -44,19 +47,15 @@ func TestWrapAnthropicToolsUnchanged(t *testing.T) {
 		`{"tools":[{"name":"T","input_schema":{"type":"object","properties":{"a":{"anyOf":[{"type":"string"}]}}}}],"messages":[]}`,
 		// No messages: Factory's endpoint shape is not this one.
 		`{"tools":[{"name":"T","input_schema":{"anyOf":[{"type":"string"}]}}]}`,
-		`not json`,
-		`[]`,
 	}
 	for _, raw := range cases {
-		if raw != "not json" {
-			requireJSON(t, raw)
-		}
-		out, wrapped, err := wrapAnthropicToolsError([]byte(raw))
+		body := decodeObject(t, []byte(raw))
+		wrapped, err := wrapAnthropicTools(body)
 		if err != nil {
 			t.Errorf("%s: unexpected error %v", raw, err)
 		}
-		if string(out) != raw {
-			t.Errorf("%s: body changed to %s", raw, out)
+		if !reflect.DeepEqual(body, decodeObject(t, []byte(raw))) {
+			t.Errorf("%s: body changed to %v", raw, body)
 		}
 		if len(wrapped) != 0 {
 			t.Errorf("%s: wrapped %v, want none", raw, wrapped)
@@ -81,14 +80,14 @@ func TestWrapAnthropicTools(t *testing.T) {
 			{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}
 		]
 	}`)
-	out, wrapped, err := wrapAnthropicToolsError(raw)
+	body := decodeObject(t, raw)
+	wrapped, err := wrapAnthropicTools(body)
 	if err != nil {
-		t.Fatalf("wrapAnthropicToolsError: %v", err)
+		t.Fatalf("wrapAnthropicTools: %v", err)
 	}
 	if !wrapped["T"] {
 		t.Fatalf("wrapped = %v, want T", wrapped)
 	}
-	body := decodeObject(t, out)
 	schema := at(t, body, "tools", 0, "input_schema").(map[string]any)
 	if typ, _ := stringAt(schema, "type"); typ != "object" {
 		t.Errorf("envelope type = %q", typ)
@@ -149,11 +148,11 @@ func TestWrapAnthropicToolsSkipsDataNamedLikeSchemaKeywords(t *testing.T) {
 			{"type":"object","const":{"$ref":"#/keep"},"default":{"anyOf":[]},"examples":[{"$ref":"#/keep"}]}
 		]
 	}}],"messages":[]}`)
-	out, _, err := wrapAnthropicToolsError(raw)
+	body := decodeObject(t, raw)
+	_, err := wrapAnthropicTools(body)
 	if err != nil {
-		t.Fatalf("wrapAnthropicToolsError: %v", err)
+		t.Fatalf("wrapAnthropicTools: %v", err)
 	}
-	body := decodeObject(t, out)
 	schema := at(t, body, "tools", 0, "input_schema", "properties", "arguments", "anyOf", 0).(map[string]any)
 	if constValue, _ := stringAt(objectOf(schema["const"]), "$ref"); constValue != "#/keep" {
 		t.Errorf("const.$ref = %q, want it untouched", constValue)
@@ -177,23 +176,13 @@ func TestWrapAnthropicToolsRecursiveAnchorRefused(t *testing.T) {
 	}
 	for _, raw := range cases {
 		requireJSON(t, raw)
-		out, wrapped, err := wrapAnthropicToolsError([]byte(raw))
-		if err == nil {
+		prepared, err := prepareUpstreamBody("anthropic", []byte(raw), "claude-opus-5-5", false)
+		if !errors.Is(err, errRecursiveToolSchema) {
 			t.Errorf("%s: no error for a recursive schema", raw)
 		}
-		if string(out) != raw {
-			t.Errorf("%s: body changed although refused", raw)
+		if len(prepared.Body) != 0 || len(prepared.Wrapped) != 0 {
+			t.Errorf("%s: prepared body despite schema error: %+v", raw, prepared)
 		}
-		if len(wrapped) != 0 {
-			t.Errorf("%s: wrapped %v although refused", raw, wrapped)
-		}
-	}
-	// The contract's two-value form reports the refusal separately.
-	if out, wrapped := wrapAnthropicTools([]byte(cases[0])); len(wrapped) != 0 || string(out) != cases[0] {
-		t.Errorf("wrapAnthropicTools did not refuse: %s %v", out, wrapped)
-	}
-	if wrapAnthropicToolsRefused() == nil {
-		t.Error("wrapAnthropicToolsRefused reported no refusal")
 	}
 }
 
@@ -201,15 +190,16 @@ func TestWrapAnthropicToolsRecursiveAnchorRefused(t *testing.T) {
 // that stays a resource root needs no relocation and is accepted.
 func TestWrapAnthropicToolsRecursiveAnchorWithID(t *testing.T) {
 	raw := []byte(`{"tools":[{"name":"T","input_schema":{"$id":"https://example.com/r","$recursiveAnchor":true,"anyOf":[{"type":"string"}]}}],"messages":[]}`)
-	out, wrapped, err := wrapAnthropicToolsError(raw)
+	body := decodeObject(t, raw)
+	wrapped, err := wrapAnthropicTools(body)
 	if err != nil {
 		t.Fatalf("unexpected refusal: %v", err)
 	}
 	if !wrapped["T"] {
 		t.Fatalf("wrapped = %v, want T", wrapped)
 	}
-	if string(out) == string(raw) {
-		t.Error("body unchanged")
+	if got := at(t, body, "tools", 0, "input_schema", "properties", "arguments", "$id"); got != "https://example.com/r" {
+		t.Errorf("resource root ID = %v", got)
 	}
 }
 
@@ -221,11 +211,11 @@ func TestWrapAnthropicToolsLegacyDraft(t *testing.T) {
 		"anyOf":[{"$ref":"#/definitions/A"}],
 		"definitions":{"A":{"id":"https://example.com/a","oneOf":[{"$ref":"#/local"}]}}
 	}}],"messages":[]}`)
-	out, _, err := wrapAnthropicToolsError(raw)
+	body := decodeObject(t, raw)
+	_, err := wrapAnthropicTools(body)
 	if err != nil {
-		t.Fatalf("wrapAnthropicToolsError: %v", err)
+		t.Fatalf("wrapAnthropicTools: %v", err)
 	}
-	body := decodeObject(t, out)
 	arguments := at(t, body, "tools", 0, "input_schema", "properties", "arguments").(map[string]any)
 	if ref, _ := stringAt(objectOf(arrayOf(arguments["anyOf"])[0]), "$ref"); ref != "#/properties/arguments/definitions/A" {
 		t.Errorf("draft-04 anyOf[0].$ref = %q", ref)
@@ -240,9 +230,9 @@ func TestUnwrapAnthropicArgument(t *testing.T) {
 	if err != nil {
 		t.Fatalf("decodeJSON: %v", err)
 	}
-	input, err := unwrapAnthropicArgument(value, "Bash")
-	if err != nil {
-		t.Fatalf("unwrapAnthropicArgument: %v", err)
+	input, ok := unwrapAnthropicArgument(value)
+	if !ok {
+		t.Fatal("expected wrapped arguments")
 	}
 	if command, _ := stringAt(objectOf(input), "command"); command != "ls" {
 		t.Errorf("unwrapped input = %v", input)
@@ -259,8 +249,48 @@ func TestUnwrapAnthropicArgument(t *testing.T) {
 		if err != nil {
 			t.Fatalf("decodeJSON(%s): %v", bad, err)
 		}
-		if _, err := unwrapAnthropicArgument(invalid, "Bash"); err == nil {
+		if _, ok := unwrapAnthropicArgument(invalid); ok {
 			t.Errorf("unwrapAnthropicArgument(%s) accepted a bad envelope", bad)
 		}
+	}
+}
+
+func TestWrappedAnthropicResponsePreservesCall(t *testing.T) {
+	wrapped := map[string]bool{"Bash": true}
+	raw := []byte(`{"content":[{"type":"tool_use","id":"tool_7","name":"Bash","input":{"arguments":{"text":"# Harness","id":9007199254740993}}}]}`)
+	want := []byte(`{"content":[{"type":"tool_use","id":"tool_7","name":"Bash","input":{"text":"# Harness","id":9007199254740993}}]}`)
+	if got := unwrapAnthropicResponse(raw, wrapped); !reflect.DeepEqual(decodeObject(t, got), decodeObject(t, want)) {
+		t.Fatalf("response: %s", got)
+	}
+
+	stream := newSchemaStream(wrapped)
+	lines := []string{
+		`data: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"tool_7","name":"Bash","input":{}}}`,
+		`data: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"arguments\":{\"text\":\"# Harness\","}}`,
+		`data: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"\"id\":9007199254740993}}"}}`,
+		`data: {"type":"content_block_stop","index":1}`,
+	}
+	if start := stream.line([]byte(lines[0] + "\n")); len(start) != 1 || !strings.Contains(string(start[0]), `"id":"tool_7","input":{},"name":"Bash"`) {
+		t.Fatalf("stream start lost call identity: %q", start)
+	}
+	for _, line := range lines[1:3] {
+		if out := stream.line([]byte("event: content_block_delta\n")); len(out) != 0 {
+			t.Fatalf("wrapped delta event passed through before its data: %q", out)
+		}
+		if out := stream.line([]byte(line + "\n")); len(out) != 0 {
+			t.Fatalf("wrapped delta passed through: %q", out)
+		}
+	}
+	if out := stream.line([]byte("event: content_block_stop\n")); len(out) != 0 {
+		t.Fatalf("wrapped stop event passed through before its data: %q", out)
+	}
+	out := stream.line([]byte(lines[3] + "\n"))
+	if len(out) != 5 || string(out[0]) != "event: content_block_delta\n" || string(out[3]) != "event: content_block_stop\n" {
+		t.Fatalf("stream stop: %q", out)
+	}
+	delta := decodeObject(t, []byte(strings.TrimPrefix(string(out[1]), "data: ")))
+	partial, _ := stringAt(objectOf(delta["delta"]), "partial_json")
+	if !reflect.DeepEqual(decodeObject(t, []byte(partial)), at(t, decodeObject(t, want), "content", 0, "input")) {
+		t.Fatalf("stream lost arguments: %s", partial)
 	}
 }

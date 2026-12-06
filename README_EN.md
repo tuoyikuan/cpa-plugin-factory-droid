@@ -1,77 +1,35 @@
-# cpa-plugin-factory-droid
-[简体中文](./README.md) | English
+# Factory provider for CLIProxyAPI
 
-A **Factory Droid** plugin for [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI).
-Client request adaptation and compatibility are modeled after [magpie's Factory plugin](https://github.com/magpie-community/plugins/tree/main/packages/factory).
+[简体中文](README.md) · English
 
-## Overview
+`factory-droid` runs inside a [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI) gateway, not inside OpenCode. It is a community provider, not an official Factory client. A client selects `factory/<model ID>` and authenticates to the gateway. Factory determines which accounts, organizations and clients may use its service; a catalog entry is not an authorization grant.
 
-From personal experience, Factory Droid seems to offer a relatively generous Opus quota compared to other third-party providers. However, Factory is quite strict with IP filtering—if sign-in or requests fail, check your IP and logs first.
+## Installation
 
-### Quota Estimates
-
-Factory Droid $20 plan:
-- 5h limit: ~$20
-- 1w limit: ~$60
-- 1m limit: ~$240
-
-Devin $20 plan:
-- 1d limit: ~$15
-- 1w limit: ~$30
-- 1m limit: ~$120
-
-## Usage
-
-### 1. Install via Plugin Store
-
-Enable plugins in CLIProxyAPI's `config.yaml` and add this repository's store source:
+Use a plugin-capable CPA build (tested with 8.1.15). Merge these settings with the existing `plugins` section, then select `factory-droid` from **this repository's source** in the plugin store. Two plugins with this ID cannot coexist. Manual installers can verify their platform ZIP against `checksums.txt` on the [release page](https://github.com/tuoyikuan/cpa-plugin-factory-droid/releases).
 
 ```yaml
 plugins:
   enabled: true
-  dir: "plugins"
+  dir: plugins
   store-sources:
-    - "https://raw.githubusercontent.com/dyingsunlight/cpa-plugin-factory-droid/main/registry.json"
+    - https://raw.githubusercontent.com/tuoyikuan/cpa-plugin-factory-droid/main/registry.json
+  configs:
+    factory-droid:
+      enabled: true
 ```
 
-Open CLIProxyAPI Management Panel → **Plugins** → **Plugin Store**, then install **`factory-droid`**.
+Keep authorized Factory API keys in CPA's credential store (`type: factory`), not in plugin config or downstream clients. Device authorization requires the operator's Factory-authorized OAuth client ID (`oauth_client_id`). The plugin has no built-in official CLI client ID or local Keychain access. Installation alone does not sign in or verify model access.
 
-### 2. Sign In & View Quota
+## Request handling
 
-- **OAuth Login**: Open Management Panel → **OAuth Login** → **Factory Droid**, then complete authorization in your browser. Tokens are persisted and refreshed automatically.
-- **Static API Key**: You can also upload or place a JSON credential file under `auths/`:
-  ```json
-  {
-    "type": "factory",
-    "api_key": "fk-your-api-key",
-    "base_url": "https://api.factory.ai",
-    "label": "Factory API Key"
-  }
-  ```
-- **Quota**: View `Standard` and `Droid Core` usage limits and reset windows directly on the **Auth Files** card or the **Quota Management** page.
+- Uses its own client identity and the CPA SDK's supported conversions between Messages, Responses, Chat Completions and Gemini. It does not disguise prompts or tool names to obtain access. Upstream HTTP policy rejections retain their status and available request ID without replay.
+- Recognizes conversation headers, including `x-opencode-session`, and body session keys. Session affinity does not guarantee a cache hit.
+- Fetches [public model metadata](https://docs.factory.com/models.md) without account credentials, caching the last valid catalog in memory and using a bundled snapshot on cold start. The quota panel can query the account's Standard and Droid Core usage windows.
+- Estimates text token counts locally rather than reporting a billable token count. Anthropic requests above `max_body_bytes` (default 4,000,000; 0 disables proactive trimming) may omit older attachments. For HTTP 413 the plugin can retry once with a smaller body. Omitted attachments are not visible to the model.
 
-### 3. Call Models
+## Building
 
-All models use the `factory/` prefix to avoid colliding with native providers, for example:
+Run `go vet ./...`, `go test -race ./...` and `./build.sh --native`. To build Linux packages with Docker, use `./build.sh --linux-amd64 dist/linux-amd64` or `./build.sh --linux-arm64 dist/linux-arm64`. Linux builds target GLIBC 2.35. Releases contain Linux and macOS libraries for amd64 and arm64. Native plugins share the gateway's process privileges; verify the source and artifact before loading it.
 
-- Claude: `factory/claude-opus-5-5`, `factory/claude-sonnet-5-5`, `factory/claude-opus-4-6`, `factory/claude-sonnet-4-6`
-- OpenAI / xAI: `factory/gpt-6.2-sol`, `factory/gpt-6.1-sol`, `factory/gpt-5.4`, `factory/grok-4.7`
-- Others: `factory/glm-5.3`, `factory/kimi-k3`, `factory/gemini-4-neon`, `factory/deepseek-v4.1-flash`, `factory/minimax-m3`, `factory/qwen3.8-max`
-
-Query `/v1/models` or click **Models** on the credential card in the management panel for the full list.
-
-You can also add custom model aliases for seamless integration with tools like Claude Code (replacing only the endpoint and API key).
-
-## Risks & Disclaimer
-
-- **Unofficial project**: This plugin is not affiliated with or endorsed by Factory and relies on undocumented client endpoints and behaviors.
-- **Breakage risk**: Factory may change its APIs, model lineup, or policy checks at any time, which can cause errors such as `403 content_policy_rejected` or stop the plugin from working altogether.
-- **Account & ToS risk**: Accessing a Factory subscription through third-party proxies or unofficial clients may violate Factory's Terms of Service and can result in rate limiting, service denial, or account suspension. Use at your own risk.
-
-## License
-
-[MIT](./LICENSE)
-
-## Community Links
-
-[linux.do](https://linux.do)
+Based on `dyingsunlight/cpa-plugin-factory-droid`. [MIT license](LICENSE).

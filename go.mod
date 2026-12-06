@@ -2,7 +2,11 @@ module factory-droid-plugin
 
 go 1.26.10
 
-require github.com/router-for-me/CLIProxyAPI/v8 v8.1.8
+require (
+	github.com/router-for-me/CLIProxyAPI/v8 v8.1.15
+	github.com/tiktoken-go/tokenizer v0.8.1
+	gopkg.in/yaml.v3 v3.0.1
+)
 
 require (
 	github.com/MoeForge/moego v0.1.0-alpha.5 // indirect
@@ -11,6 +15,7 @@ require (
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect
 	github.com/cloudwego/base64x v0.1.4 // indirect
 	github.com/cloudwego/iasm v0.2.0 // indirect
+	github.com/dlclark/regexp2/v2 v2.5.1 // indirect
 	github.com/gabriel-vasile/mimetype v1.4.3 // indirect
 	github.com/gin-contrib/sse v0.1.0 // indirect
 	github.com/gin-gonic/gin v1.10.1 // indirect
@@ -38,5 +43,4 @@ require (
 	golang.org/x/sys v0.49.0 // indirect
 	golang.org/x/text v0.43.0 // indirect
 	google.golang.org/protobuf v1.34.1 // indirect
-	gopkg.in/yaml.v3 v3.0.1 // indirect
 )

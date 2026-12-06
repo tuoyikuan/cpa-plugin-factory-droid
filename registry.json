@@ -4,12 +4,12 @@
     {
       "id": "factory-droid",
       "name": "Factory Droid",
-      "description": "Unified Factory Droid plugin providing native WorkOS OAuth login, native Quota tracking (Standard & Droid Core limits), automatic token refresh, client metadata adaptation, and all Factory models (Claude, GPT, Grok, GLM, Kimi, Gemini, DeepSeek, MiniMax, Qwen, Mistral) through one credential and one plugin.",
-      "author": "dyingsunlight",
-      "version": "0.4.2",
-      "repository": "https://github.com/dyingsunlight/cpa-plugin-factory-droid",
+      "description": "Factory provider with dynamic model discovery, quota reporting, session affinity, protocol translation and local token estimates. Upstream policy rejections are returned without replay.",
+      "author": "tuoyikuan",
+      "version": "0.5.0",
+      "repository": "https://github.com/tuoyikuan/cpa-plugin-factory-droid",
       "logo": "https://app.factory.ai/logo-180.png",
-      "homepage": "https://github.com/dyingsunlight/cpa-plugin-factory-droid",
+      "homepage": "https://github.com/tuoyikuan/cpa-plugin-factory-droid",
       "license": "MIT",
       "tags": [
         "factory",
@@ -27,7 +27,7 @@
       "locales": {
         "zh-CN": {
           "name": "Factory Droid",
-          "description": "统一版 Factory Droid 插件：单个插件、单张凭证卡片提供原生 OAuth 网页登录、原生额度查询（Standard / Droid Core）、凭证自动续期、客户端适配，以及全部 Factory 模型代理（Claude、GPT、Grok、GLM、Kimi、Gemini、DeepSeek、MiniMax、Qwen、Mistral）。"
+          "description": "Factory 上游提供商：动态模型目录、额度查询、会话关联、协议转换和本地 token 估算。上游策略拒绝直接返回，不重新发送。"
         }
       },
       "install": {

@@ -10,7 +10,7 @@ import (
 )
 
 func TestUnifiedRegisterModelsAndSingleAuth(t *testing.T) {
-	regRaw, ok := handleRegister()
+	regRaw, ok := handleRegister(nil)
 	if !ok {
 		t.Fatalf("handleRegister failed: %s", string(regRaw))
 	}
@@ -20,8 +20,10 @@ func TestUnifiedRegisterModelsAndSingleAuth(t *testing.T) {
 	}
 	var reg struct {
 		Metadata struct {
-			Name    string `json:"Name"`
-			Version string `json:"Version"`
+			Name         string           `json:"Name"`
+			Version      string           `json:"Version"`
+			Author       string           `json:"Author"`
+			ConfigFields []map[string]any `json:"ConfigFields"`
 		} `json:"metadata"`
 		Capabilities struct {
 			ModelProvider         bool     `json:"model_provider"`
@@ -38,6 +40,12 @@ func TestUnifiedRegisterModelsAndSingleAuth(t *testing.T) {
 	if reg.Metadata.Name != "factory-droid" {
 		t.Fatalf("metadata.Name = %q, want factory-droid", reg.Metadata.Name)
 	}
+	if reg.Metadata.Author != "tuoyikuan" {
+		t.Fatalf("metadata.Author = %q, want tuoyikuan", reg.Metadata.Author)
+	}
+	if len(reg.Metadata.ConfigFields) == 0 {
+		t.Fatalf("expected non-empty ConfigFields")
+	}
 	if !reg.Capabilities.ModelProvider || !reg.Capabilities.AuthProvider || !reg.Capabilities.QuotaProvider || !reg.Capabilities.Executor {
 		t.Fatalf("capabilities = %+v, want all true", reg.Capabilities)
 	}
@@ -45,9 +53,9 @@ func TestUnifiedRegisterModelsAndSingleAuth(t *testing.T) {
 		t.Fatalf("formats = in:%v out:%v, want 5 formats each", reg.Capabilities.ExecutorInputFormats, reg.Capabilities.ExecutorOutputFormats)
 	}
 
-	modelsRaw, ok := handleModels()
+	modelsRaw, ok := handleModelsStatic()
 	if !ok {
-		t.Fatalf("handleModels failed: %s", string(modelsRaw))
+		t.Fatalf("handleModelsStatic failed: %s", string(modelsRaw))
 	}
 	if err := json.Unmarshal(modelsRaw, &env); err != nil {
 		t.Fatalf("unmarshal models: %v", err)
@@ -62,7 +70,7 @@ func TestUnifiedRegisterModelsAndSingleAuth(t *testing.T) {
 	if modelsResp.Provider != "factory" {
 		t.Fatalf("Provider = %q, want factory", modelsResp.Provider)
 	}
-	wantCount := len(anthropicModels) + len(responsesModels) + len(chatModels)
+	wantCount := len(activeCatalogSpecs())
 	if len(modelsResp.Models) != wantCount {
 		t.Fatalf("len(Models) = %d, want %d", len(modelsResp.Models), wantCount)
 	}
@@ -93,19 +101,22 @@ func TestResolveModelRoute(t *testing.T) {
 		{"factory/gpt-6.1-sol", "responses", "gpt-6.1-sol", "openai"},
 		{"factory/grok-4.7", "responses", "grok-4.7", "xai"},
 		{"factory/glm-5.3", "chat", "glm-5.3", "fireworks"},
-		{"factory/gemini-4-neon", "chat", "gemini-4-neon", "google"},
+		{"factory/gemini-4-neon", "gemini", "gemini-4-neon", "google"},
 		{"factory/mistral-large-4", "chat", "mistral-large-4", "mistral"},
-		{"factory/claude-future-9", "anthropic", "claude-future-9", "anthropic"},
-		{"factory/gpt-9-pro", "responses", "gpt-9-pro", "openai"},
-		{"factory/grok-9", "responses", "grok-9", "xai"},
-		{"factory/gemini-9", "chat", "gemini-9", "google"},
-		{"factory/deepseek-v9", "chat", "deepseek-v9", "fireworks"},
+		{"factory/claude-future-9", "", "claude-future-9", ""},
+		{"factory/gpt-9-pro", "", "gpt-9-pro", ""},
+		{"factory/grok-9", "", "grok-9", ""},
+		{"factory/gemini-9", "", "gemini-9", ""},
+		{"factory/deepseek-v9", "", "deepseek-v9", ""},
 	}
 	for _, tc := range cases {
-		flavor, upstream, provider, _ := resolveModelRoute(tc.in)
+		flavor, upstream, provider, spec := resolveModelRoute(tc.in)
 		if flavor != tc.wantFlavor || upstream != tc.wantUpstream || provider != tc.wantProvider {
 			t.Errorf("resolveModelRoute(%q) = (%q, %q, %q), want (%q, %q, %q)",
 				tc.in, flavor, upstream, provider, tc.wantFlavor, tc.wantUpstream, tc.wantProvider)
+		}
+		if (spec == nil) != (tc.wantFlavor == "") {
+			t.Errorf("resolveModelRoute(%q) spec = %v", tc.in, spec)
 		}
 	}
 }
@@ -140,6 +151,7 @@ func TestCrossProtocolRequestMatrix(t *testing.T) {
 		"factory/claude-opus-5-5",
 		"factory/gpt-6.1-sol",
 		"factory/glm-5.3",
+		"factory/gemini-4-neon",
 	}
 
 	for clientFmt, payload := range clientPayloads {
@@ -154,7 +166,7 @@ func TestCrossProtocolRequestMatrix(t *testing.T) {
 			if needsResp != wantTranslate {
 				t.Errorf("%s -> %s needsResp = %v, want %v", clientFmt, targetModel, needsResp, wantTranslate)
 			}
-			prepared, err := prepareUpstreamBody(flavor, translated, upstreamModel, true, false)
+			prepared, err := prepareUpstreamBody(flavor, translated, upstreamModel, true)
 			if err != nil {
 				t.Errorf("%s -> %s (%s) prepareUpstreamBody error: %v", clientFmt, targetModel, flavor, err)
 				continue
@@ -238,8 +250,7 @@ func TestClaudeToResponsesAppliesReasoningSummaryForUpdatesBeta(t *testing.T) {
 	}
 }
 
-func TestStreamTranslationCrossProtocolWithToolRestore(t *testing.T) {
-	// Claude Code calling factory/gpt-6.1-sol (responses) with Bash tool (aliased to Execute).
+func TestStreamTranslationCrossProtocolPreservesToolCall(t *testing.T) {
 	claudeReq := []byte(`{
 		"model":"factory/gpt-6.1-sol",
 		"max_tokens":1024,
@@ -251,15 +262,14 @@ func TestStreamTranslationCrossProtocolWithToolRestore(t *testing.T) {
 	if err != nil || !needsResp {
 		t.Fatalf("translateInboundRequest failed: needsResp=%v err=%v", needsResp, err)
 	}
-	prepared, err := prepareUpstreamBody(flavor, translated, upstreamModel, true, false)
+	prepared, err := prepareUpstreamBody(flavor, translated, upstreamModel, true)
 	if err != nil {
 		t.Fatalf("prepareUpstreamBody failed: %v", err)
 	}
-	if prepared.Aliases["Execute"] != "Bash" {
-		t.Fatalf("expected Execute->Bash alias, got %v", prepared.Aliases)
+	if name := at(t, decodeObject(t, prepared.Body), "tools", 0, "name"); name != "Bash" {
+		t.Fatalf("upstream tool name = %v, want Bash", name)
 	}
 
-	rewriter := newStreamRewriter(prepared.Aliases, prepared.Wrapped)
 	translator := newStreamTranslator(sdktranslator.FormatClaude, flavor, "factory/gpt-6.1-sol", claudeReq, prepared.Body)
 
 	upstreamLines := []string{
@@ -267,13 +277,13 @@ func TestStreamTranslationCrossProtocolWithToolRestore(t *testing.T) {
 		"data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-6.1-sol\"}}\n",
 		"\n",
 		"event: response.output_item.added\n",
-		"data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_1\",\"name\":\"Execute\",\"arguments\":\"\"}}\n",
+		"data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_1\",\"name\":\"Bash\",\"arguments\":\"\"}}\n",
 		"\n",
 		"event: response.function_call_arguments.delta\n",
 		"data: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":0,\"delta\":\"{\\\"command\\\":\\\"ls\\\"}\"}\n",
 		"\n",
 		"event: response.output_item.done\n",
-		"data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_1\",\"name\":\"Execute\",\"arguments\":\"{\\\"command\\\":\\\"ls\\\"}\"}}\n",
+		"data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_1\",\"name\":\"Bash\",\"arguments\":\"{\\\"command\\\":\\\"ls\\\"}\"}}\n",
 		"\n",
 		"event: response.completed\n",
 		"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"status\":\"completed\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}}\n",
@@ -282,10 +292,8 @@ func TestStreamTranslationCrossProtocolWithToolRestore(t *testing.T) {
 
 	var emitted strings.Builder
 	for _, raw := range upstreamLines {
-		for _, rw := range rewriter.line([]byte(raw)) {
-			for _, tr := range translator.line(rw) {
-				emitted.Write(tr)
-			}
+		for _, tr := range translator.line([]byte(raw)) {
+			emitted.Write(tr)
 		}
 	}
 	for _, tr := range translator.finish() {
@@ -296,11 +304,8 @@ func TestStreamTranslationCrossProtocolWithToolRestore(t *testing.T) {
 	if !strings.Contains(got, "event: message_start") || !strings.Contains(got, "event: content_block_start") {
 		t.Fatalf("expected Claude SSE events, got:\n%s", got)
 	}
-	if !strings.Contains(got, `"name":"Bash"`) {
-		t.Fatalf("expected restored tool name Bash in translated Claude stream, got:\n%s", got)
-	}
-	if strings.Contains(got, `"name":"Execute"`) {
-		t.Fatalf("aliased tool name Execute leaked into translated Claude stream:\n%s", got)
+	if !strings.Contains(got, `"name":"Bash"`) || !strings.Contains(got, `"id":"call_1"`) || !strings.Contains(got, `\"command\":\"ls\"`) {
+		t.Fatalf("expected tool name, call ID and arguments in translated Claude stream, got:\n%s", got)
 	}
 	if strings.Contains(got, "event: response.created") {
 		t.Fatalf("raw upstream responses event leaked into Claude stream:\n%s", got)
@@ -314,7 +319,7 @@ func TestStreamTranslationOpenAIChatToClaude(t *testing.T) {
 	if err != nil || !needsResp {
 		t.Fatalf("translateInboundRequest failed: needsResp=%v err=%v", needsResp, err)
 	}
-	prepared, err := prepareUpstreamBody(flavor, translated, upstreamModel, true, false)
+	prepared, err := prepareUpstreamBody(flavor, translated, upstreamModel, true)
 	if err != nil {
 		t.Fatalf("prepareUpstreamBody failed: %v", err)
 	}

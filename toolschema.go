@@ -3,15 +3,13 @@ package main
 import (
 	"encoding/json"
 	"errors"
-	"fmt"
 	"net/url"
 	"strings"
-	"sync"
 )
 
-// Factory rejects composition keywords at a tool schema's root. Keep the
-// original schema under one argument, and hide that wire-only envelope from the
-// caller in both replies and the next turn's history.
+// Factory's Anthropic endpoint requires an object schema without a root
+// composition keyword. The wire envelope retains the caller's schema under
+// one required property and is reversed when returning tool arguments.
 
 // wrappedArgument is the single property a wrapped schema is declared with, and
 // the key its arguments are carried under.
@@ -152,25 +150,13 @@ func truthyJSON(value any) bool {
 	}
 }
 
-// wrapAnthropicToolsError wraps each tool whose input_schema is rooted at a
-// composition keyword, and each historical tool_use input for those tools, and
-// returns the names it wrapped. It refuses, returning the body unchanged, a
-// schema whose recursive anchor would have to move.
-func wrapAnthropicToolsError(raw []byte) ([]byte, map[string]bool, error) {
-	wrapped := map[string]bool{}
-	value, err := decodeJSON(raw)
-	if err != nil {
-		return raw, wrapped, nil
-	}
-	request := objectOf(value)
-	if request == nil {
-		return raw, wrapped, nil
-	}
+func wrapAnthropicTools(request map[string]any) (map[string]bool, error) {
 	tools := arrayOf(request["tools"])
 	messages := arrayOf(request["messages"])
 	if tools == nil || messages == nil {
-		return raw, wrapped, nil
+		return nil, nil
 	}
+	wrapped := make(map[string]bool)
 	for _, toolValue := range tools {
 		tool := objectOf(toolValue)
 		if tool == nil {
@@ -185,7 +171,7 @@ func wrapAnthropicToolsError(raw []byte) ([]byte, map[string]bool, error) {
 			continue
 		}
 		if err := rebaseSchemaPointers(schema, true, legacyDraftSchema(schema)); err != nil {
-			return raw, map[string]bool{}, err
+			return nil, err
 		}
 		envelope := map[string]any{
 			"type":                 "object",
@@ -207,7 +193,7 @@ func wrapAnthropicToolsError(raw []byte) ([]byte, map[string]bool, error) {
 		wrapped[name] = true
 	}
 	if len(wrapped) == 0 {
-		return raw, wrapped, nil
+		return nil, nil
 	}
 	for _, messageValue := range messages {
 		message := objectOf(messageValue)
@@ -233,45 +219,14 @@ func wrapAnthropicToolsError(raw []byte) ([]byte, map[string]bool, error) {
 			}
 		}
 	}
-	out, err := encodeJSON(request)
-	if err != nil {
-		return raw, map[string]bool{}, err
-	}
-	return out, wrapped, nil
+	return wrapped, nil
 }
 
-var (
-	wrapToolsErrMu sync.Mutex
-	wrapToolsErr   error
-)
-
-// wrapAnthropicTools keeps the contract main.go and sanitize.go call: the body
-// and the names wrapped. The refusal of a recursive schema is left for
-// wrapAnthropicToolsRefused to report, since the body is then unchanged and a
-// recursive schema already belonged to the caller.
-func wrapAnthropicTools(raw []byte) ([]byte, map[string]bool) {
-	out, wrapped, err := wrapAnthropicToolsError(raw)
-	wrapToolsErrMu.Lock()
-	wrapToolsErr = err
-	wrapToolsErrMu.Unlock()
-	return out, wrapped
-}
-
-// wrapAnthropicToolsRefused returns the refusal the last wrapAnthropicTools
-// call met, if any.
-func wrapAnthropicToolsRefused() error {
-	wrapToolsErrMu.Lock()
-	defer wrapToolsErrMu.Unlock()
-	return wrapToolsErr
-}
-
-// unwrapAnthropicArgument returns the input inside the one-key arguments
-// envelope, and an error when the input is not that exact envelope.
-func unwrapAnthropicArgument(input any, name string) (any, error) {
+func unwrapAnthropicArgument(input any) (any, bool) {
 	if envelope := objectOf(input); envelope != nil {
 		if value, has := envelope[wrappedArgument]; has && len(envelope) == 1 {
-			return value, nil
+			return value, true
 		}
 	}
-	return nil, fmt.Errorf("Factory: tool %s returned invalid wrapped arguments", name)
+	return nil, false
 }

@@ -6,17 +6,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"os"
 	"strings"
-	"sync"
-	"time"
 )
 
 const (
-	droidClientVersion      = "1.20.0"
-	droidUserAgent          = "factory-cli/" + droidClientVersion
-	openaiPlatformHeaderVal = "org-bHuLtG1fGmYk5YaOihAAXFBw"
-	anthropicAPIVersion     = "2023-06-01"
+	anthropicAPIVersion   = "2023-06-01"
+	anthropicFastModeBeta = "fast-mode-2026-02-01"
 )
 
 func endpointPathForFlavor(flavor string) string {
@@ -25,6 +20,8 @@ func endpointPathForFlavor(flavor string) string {
 		return "/api/llm/a/v1/messages"
 	case "responses":
 		return "/api/llm/o/v1/responses"
+	case "gemini":
+		return "/api/llm/g/v1/generate"
 	case "chat":
 		return "/api/llm/o/v1/chat/completions"
 	default:
@@ -41,34 +38,14 @@ func newUUIDv4() string {
 		b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
 }
 
-// upstreamRequest is a request ready for Factory: the body as it must be sent,
-// the tool names the caller used (so the reply speaks them again), the tools
-// whose schema was wrapped, and the declared tool set (the key cached refusals
-// are remembered under).
 type upstreamRequest struct {
-	Body    []byte
-	Aliases map[string]string
-	Wrapped map[string]bool
-	ToolSet string
+	Body     []byte
+	Wrapped  map[string]bool
+	FastBeta bool
 }
 
-// prepareUpstreamBody adapts a payload for Factory. Adaptation follows
-// magpie's Factory plugin: droid's preamble first, fixed client metadata
-// rewritten, refused tool names aliased, then one final sanitize pass. A body
-// needs the model set even when nothing else changes, so it is always
-// re-serialized once here.
-func prepareUpstreamBody(flavor string, payload []byte, upstreamModel string, stream bool, every bool) (upstreamRequest, error) {
-	var adapted []byte
-	switch flavor {
-	case "anthropic":
-		adapted, _ = anthropicBody(payload)
-	case "responses", "chat":
-		adapted, _ = droidBody(flavor, payload)
-	default:
-		adapted = payload
-	}
-
-	value, err := decodeJSON(adapted)
+func prepareUpstreamBody(flavor string, payload []byte, upstreamModel string, stream bool) (upstreamRequest, error) {
+	value, err := decodeJSON(payload)
 	if err != nil {
 		return upstreamRequest{}, fmt.Errorf("factory: invalid JSON payload: %w", err)
 	}
@@ -76,7 +53,13 @@ func prepareUpstreamBody(flavor string, payload []byte, upstreamModel string, st
 	if request == nil {
 		return upstreamRequest{}, fmt.Errorf("factory: payload is not a JSON object")
 	}
-	request["model"] = upstreamModel
+	if flavor == "gemini" {
+		body, err := encodeGeminiBody(upstreamModel, request)
+		return upstreamRequest{Body: body}, err
+	}
+
+	effectiveModel, fastBeta := applyFastMode(flavor, upstreamModel, request)
+	request["model"] = effectiveModel
 	request["stream"] = stream
 	switch flavor {
 	case "anthropic":
@@ -84,33 +67,76 @@ func prepareUpstreamBody(flavor string, payload []byte, upstreamModel string, st
 			request["max_tokens"] = json.Number("8192")
 		}
 	case "responses":
+		_, _, apiProvider, _ := resolveModelRoute(upstreamModel)
+		if apiProvider == "openai" || apiProvider == "azure_openai" {
+			delete(request, "temperature")
+			delete(request, "top_p")
+		}
 		if _, ok := request["store"]; !ok {
 			request["store"] = false
 		}
+	case "chat":
+		normalizeChatSystemMessage(request)
 	}
-	body, err := encodeJSON(request)
+
+	out := upstreamRequest{FastBeta: fastBeta}
+	if flavor == "anthropic" {
+		out.Wrapped, err = wrapAnthropicTools(request)
+		if err != nil {
+			return upstreamRequest{}, err
+		}
+	}
+	out.Body, err = encodeJSON(request)
 	if err != nil {
 		return upstreamRequest{}, fmt.Errorf("factory: encode payload: %w", err)
 	}
-
-	out := upstreamRequest{ToolSet: toolSetOf(body), Wrapped: map[string]bool{}}
-	named, aliases := aliasToolNames(body, every)
-	out.Aliases = aliases
-	if flavor == "anthropic" {
-		named, out.Wrapped = wrapAnthropicTools(named)
-	}
-	out.Body = sanitizeBody(named)
-	dumpAdaptation(os.Getenv("FACTORY_ADAPT_DUMP_DIR"), flavor, payload, out.Body)
 	return out, nil
 }
 
-// conversationSessionID is the x-session-id droid sends: one per conversation,
-// the same for every request of it, so Factory's prompt cache holds. A gateway
-// conversation header wins; otherwise an id is derived from the conversation's
-// first message, which stays constant as the history grows.
+// applyFastMode aligns Fast Mode models and request flags with Droid's wire
+// contract: Anthropic Fast Mode requires speed="fast" and fast-mode beta;
+// OpenAI Responses Fast Mode requires service_tier="priority".
+func applyFastMode(flavor, upstreamModel string, request map[string]any) (effectiveModel string, needFastBeta bool) {
+	effectiveModel = upstreamModel
+	switch flavor {
+	case "anthropic":
+		speed, _ := stringAt(request, "speed")
+		askedFast := strings.EqualFold(strings.TrimSpace(speed), "fast")
+		if askedFast {
+			if fastID := fastModelIDFor(effectiveModel, "anthropic"); fastID != "" {
+				effectiveModel = fastID
+			}
+		}
+		if strings.HasSuffix(strings.ToLower(effectiveModel), "-fast") {
+			request["speed"] = "fast"
+			return effectiveModel, true
+		}
+	case "responses":
+		tier, _ := stringAt(request, "service_tier")
+		askedPriority := strings.EqualFold(strings.TrimSpace(tier), "priority")
+		if askedPriority {
+			if fastID := fastModelIDFor(effectiveModel, "responses"); fastID != "" {
+				effectiveModel = fastID
+			}
+		}
+		if strings.HasSuffix(strings.ToLower(effectiveModel), "-fast") {
+			request["service_tier"] = "priority"
+		}
+	}
+	return effectiveModel, false
+}
+
+// conversationSessionID associates requests in the same conversation for prompt caching.
 func conversationSessionID(payload []byte, inbound http.Header) string {
 	if inbound != nil {
-		for _, header := range []string{"x-session-id", "x-magpie-session", "x-opencode-session", "x-claude-code-session-id", "session_id"} {
+		for _, header := range []string{
+			"x-session-id",
+			"x-opencode-session",
+			"x-magpie-session",
+			"x-claude-code-session-id",
+			"x-conversation-id",
+			"session_id",
+		} {
 			for _, raw := range headerValuesCI(inbound, header) {
 				if v := strings.TrimSpace(raw); v != "" {
 					return v
@@ -118,11 +144,18 @@ func conversationSessionID(payload []byte, inbound http.Header) string {
 			}
 		}
 	}
+	if bodySession := bodySessionKey(payload); bodySession != "" {
+		return deriveSessionUUID(bodySession)
+	}
 	fingerprint := conversationFingerprint(payload)
 	if fingerprint == "" {
 		return newUUIDv4()
 	}
-	sum := sha256.Sum256([]byte("factory-session\x00" + fingerprint))
+	return deriveSessionUUID(fingerprint)
+}
+
+func deriveSessionUUID(seed string) string {
+	sum := sha256.Sum256([]byte("factory-session\x00" + seed))
 	var b [16]byte
 	copy(b[:], sum[:16])
 	b[6] = (b[6] & 0x0f) | 0x40
@@ -131,9 +164,25 @@ func conversationSessionID(payload []byte, inbound http.Header) string {
 		b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
 }
 
+func bodySessionKey(payload []byte) string {
+	value, err := decodeJSON(payload)
+	if err != nil {
+		return ""
+	}
+	request := objectOf(value)
+	if request == nil {
+		return ""
+	}
+	for _, key := range []string{"prompt_cache_key", "conversation"} {
+		if v, ok := stringAt(request, key); ok && strings.TrimSpace(v) != "" {
+			return key + ":" + strings.TrimSpace(v)
+		}
+	}
+	return ""
+}
+
 // conversationFingerprint names the conversation a payload belongs to: its
-// system prompt and its first user message, which the rest of a session grows
-// from and never changes.
+// system prompt and its first user message, which stays constant as history grows.
 func conversationFingerprint(payload []byte) string {
 	value, err := decodeJSON(payload)
 	if err != nil {
@@ -158,6 +207,14 @@ func conversationFingerprint(payload []byte) string {
 	case nil:
 		if instructions, ok := stringAt(request, "instructions"); ok {
 			sb.WriteString(instructions)
+		} else if si := objectOf(request["systemInstruction"]); si != nil {
+			for _, part := range arrayOf(si["parts"]) {
+				if block := objectOf(part); block != nil {
+					if text, ok := stringAt(block, "text"); ok {
+						sb.WriteString(text)
+					}
+				}
+			}
 		}
 	}
 	fingerprint := sb.String() + "\x00" + firstUserText(request)
@@ -167,10 +224,10 @@ func conversationFingerprint(payload []byte) string {
 	return fingerprint
 }
 
-// firstUserText returns the text of a request's first user turn, whichever
-// route's shape it takes.
+// firstUserText returns the text of a request's first user turn across
+// Messages, Responses, Chat, and Gemini shapes.
 func firstUserText(request map[string]any) string {
-	for _, key := range []string{"messages", "input"} {
+	for _, key := range []string{"messages", "input", "contents"} {
 		for _, item := range arrayOf(request[key]) {
 			msg := objectOf(item)
 			if msg == nil {
@@ -182,10 +239,12 @@ func firstUserText(request map[string]any) string {
 			if text, ok := stringAt(msg, "content"); ok {
 				return text
 			}
-			for _, part := range arrayOf(msg["content"]) {
-				if block := objectOf(part); block != nil {
-					if text, ok := stringAt(block, "text"); ok {
-						return text
+			for _, field := range []string{"content", "parts"} {
+				for _, part := range arrayOf(msg[field]) {
+					if block := objectOf(part); block != nil {
+						if text, ok := stringAt(block, "text"); ok {
+							return text
+						}
 					}
 				}
 			}
@@ -195,9 +254,7 @@ func firstUserText(request map[string]any) string {
 }
 
 // strippedAnthropicBetas lists Anthropic-Beta flags that must not be forwarded
-// to Factory: client-identity/auth flags Droid never sends, betas for body
-// fields the plugin strips (context_management), and betas Factory's upstream
-// Anthropic workspace rejects with HTTP 400.
+// to Factory.
 var strippedAnthropicBetas = map[string]struct{}{
 	"claude-code-20250219":            {},
 	"oauth-2025-04-20":                {},
@@ -207,8 +264,6 @@ var strippedAnthropicBetas = map[string]struct{}{
 	"thinking-resumption-2026-07-17":  {},
 }
 
-// headerValuesCI returns all header values for name matching case-insensitively.
-// RPC headers unmarshaled from JSON may not use canonical MIME keys.
 func headerValuesCI(h http.Header, name string) []string {
 	if len(h) == 0 {
 		return nil
@@ -225,12 +280,7 @@ func headerValuesCI(h http.Header, name string) []string {
 	return out
 }
 
-// filterAnthropicBetaHeader extracts caller-supplied Anthropic-Beta flags,
-// deduplicating while preserving order and omitting stripped or explicitly
-// excluded flags. Forwarding compatible betas lets Anthropic accept newer
-// Claude Code request features (per-turn-control, thinking-display-updates,
-// dangerous-tool-use, mid-conversation-system-clear-at, etc.) without 400s.
-func filterAnthropicBetaHeader(inbound http.Header, exclude map[string]struct{}) string {
+func filterAnthropicBetaHeader(inbound http.Header) string {
 	rawVals := headerValuesCI(inbound, "Anthropic-Beta")
 	if len(rawVals) == 0 {
 		return ""
@@ -247,9 +297,6 @@ func filterAnthropicBetaHeader(inbound http.Header, exclude map[string]struct{})
 			if _, drop := strippedAnthropicBetas[lower]; drop {
 				continue
 			}
-			if _, drop := exclude[lower]; drop {
-				continue
-			}
 			if _, dup := seen[lower]; dup {
 				continue
 			}
@@ -260,57 +307,20 @@ func filterAnthropicBetaHeader(inbound http.Header, exclude map[string]struct{})
 	return strings.Join(kept, ",")
 }
 
-// rejectedAnthropicBetas extracts beta names rejected by Anthropic's
-// "Unexpected value(s) `<beta>` for the `anthropic-beta` header" HTTP 400 error.
-func rejectedAnthropicBetas(status int, body []byte) []string {
-	if status != http.StatusBadRequest || len(body) == 0 {
-		return nil
+func appendAnthropicBeta(existing, token string) string {
+	token = strings.TrimSpace(token)
+	if token == "" {
+		return existing
 	}
-	var parsed struct {
-		Message string `json:"message"`
-		Error   *struct {
-			Message string `json:"message"`
-		} `json:"error"`
+	if strings.TrimSpace(existing) == "" {
+		return token
 	}
-	msg := string(body)
-	if json.Unmarshal(body, &parsed) == nil {
-		if parsed.Error != nil && strings.TrimSpace(parsed.Error.Message) != "" {
-			msg = parsed.Error.Message
-		} else if strings.TrimSpace(parsed.Message) != "" {
-			msg = parsed.Message
+	for _, part := range strings.Split(existing, ",") {
+		if strings.EqualFold(strings.TrimSpace(part), token) {
+			return existing
 		}
 	}
-	const (
-		prefix = "Unexpected value(s)"
-		suffix = "for the `anthropic-beta` header"
-	)
-	start := strings.Index(msg, prefix)
-	if start < 0 {
-		return nil
-	}
-	rest := msg[start+len(prefix):]
-	end := strings.Index(rest, suffix)
-	if end < 0 {
-		return nil
-	}
-	segment := rest[:end]
-	var betas []string
-	for {
-		open := strings.IndexByte(segment, '`')
-		if open < 0 {
-			break
-		}
-		segment = segment[open+1:]
-		close := strings.IndexByte(segment, '`')
-		if close < 0 {
-			break
-		}
-		if tok := strings.ToLower(strings.TrimSpace(segment[:close])); tok != "" {
-			betas = append(betas, tok)
-		}
-		segment = segment[close+1:]
-	}
-	return betas
+	return existing + "," + token
 }
 
 func buildUpstreamHeaders(flavor, apiProvider string, creds resolvedCreds, sessionID string, stream bool, anthropicBeta string) http.Header {
@@ -322,11 +332,8 @@ func buildUpstreamHeaders(flavor, apiProvider string, creds resolvedCreds, sessi
 	} else {
 		h.Set("Accept", "application/json")
 	}
-	h.Set("User-Agent", droidUserAgent)
-	h.Set("X-Factory-Client", "cli")
-	h.Set("X-Client-Version", droidClientVersion)
+	h.Set("User-Agent", pluginUserAgent())
 	h.Set("x-api-provider", apiProvider)
-	h.Set("x-provider-routing-source", "registry_default")
 
 	if sessionID == "" {
 		sessionID = newUUIDv4()
@@ -338,18 +345,10 @@ func buildUpstreamHeaders(flavor, apiProvider string, creds resolvedCreds, sessi
 		h.Set("X-Factory-Org-Id", creds.OrgID)
 	}
 
-	switch flavor {
-	case "anthropic":
+	if flavor == "anthropic" {
 		h.Set("anthropic-version", anthropicAPIVersion)
 		if anthropicBeta != "" {
 			h.Set("anthropic-beta", anthropicBeta)
-		}
-		// droid's Anthropic client is made with the key "placeholder", which
-		// Anthropic's SDK sends beside the bearer token.
-		h.Set("X-Api-Key", "placeholder")
-	case "responses":
-		if apiProvider == "openai" || apiProvider == "azure_openai" {
-			h.Set("OpenAI-Platform", openaiPlatformHeaderVal)
 		}
 	}
 	return h
@@ -360,14 +359,60 @@ type classifiedError struct {
 	HTTPStatus       int
 	Message          string
 	CredentialScoped bool
+	policyRejected   bool
 }
 
-// classifyUpstreamError inspects Factory's status code and JSON body so per-request
-// rejections (such as content_policy_rejected or invalid_model_id) are returned as
-// request_scoped without cooling down or disabling the entire credential.
-func classifyUpstreamError(status int, body []byte) classifiedError {
+func extractUpstreamRequestID(body []byte, headers http.Header) string {
+	var parsed struct {
+		RequestID    string `json:"requestId"`
+		RequestIDSnk string `json:"request_id"`
+		Error        *struct {
+			RequestID    string `json:"requestId"`
+			RequestIDSnk string `json:"request_id"`
+		} `json:"error"`
+	}
+	_ = json.Unmarshal(body, &parsed)
+	candidates := []string{parsed.RequestID, parsed.RequestIDSnk}
+	if parsed.Error != nil {
+		candidates = append(candidates, parsed.Error.RequestID, parsed.Error.RequestIDSnk)
+	}
+	for _, hdr := range []string{"x-request-id", "request-id", "x-amzn-requestid", "cf-ray"} {
+		candidates = append(candidates, headerValuesCI(headers, hdr)...)
+	}
+	for _, c := range candidates {
+		v := strings.TrimSpace(c)
+		if isPrintableToken(v) {
+			return v
+		}
+	}
+	return ""
+}
+
+func isPrintableToken(s string) bool {
+	if len(s) == 0 || len(s) > 128 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x21 || s[i] > 0x7e {
+			return false
+		}
+	}
+	return true
+}
+
+func requestIDSuffix(id string) string {
+	if id == "" {
+		return ""
+	}
+	return " [request_id=" + id + "]"
+}
+
+// Policy rejections and forbidden responses keep their upstream status and
+// are request-scoped so the host does not rotate or cool down credentials.
+func classifyUpstreamError(status int, body []byte, headers http.Header) classifiedError {
 	var parsed struct {
 		Code    string `json:"code"`
+		Type    string `json:"type"`
 		Detail  string `json:"detail"`
 		Message string `json:"message"`
 		Error   *struct {
@@ -379,12 +424,10 @@ func classifyUpstreamError(status int, body []byte) classifiedError {
 	}
 	_ = json.Unmarshal(body, &parsed)
 
-	upstreamCode := strings.ToLower(strings.TrimSpace(parsed.Code))
+	codes := []string{parsed.Code}
 	detail := strings.TrimSpace(parsed.Detail)
 	if parsed.Error != nil {
-		if upstreamCode == "" {
-			upstreamCode = strings.ToLower(strings.TrimSpace(firstNonEmpty(parsed.Error.Code, parsed.Error.Type)))
-		}
+		codes = append(codes, parsed.Error.Code, parsed.Error.Type)
 		if detail == "" {
 			detail = strings.TrimSpace(firstNonEmpty(parsed.Error.Detail, parsed.Error.Message))
 		}
@@ -392,24 +435,38 @@ func classifyUpstreamError(status int, body []byte) classifiedError {
 	if detail == "" {
 		detail = strings.TrimSpace(parsed.Message)
 	}
-
-	msg := fmt.Sprintf("factory upstream HTTP %d: %s", status, truncateText(string(body), 600))
-	if upstreamCode != "" && detail != "" {
-		msg = fmt.Sprintf("factory upstream HTTP %d (%s): %s", status, upstreamCode, truncateText(detail, 500))
-	} else if detail != "" {
-		msg = fmt.Sprintf("factory upstream HTTP %d: %s", status, truncateText(detail, 500))
+	codes = append(codes, parsed.Type)
+	var upstreamCode string
+	policy := false
+	for _, raw := range codes {
+		code := strings.ToLower(strings.TrimSpace(raw))
+		if upstreamCode == "" && code != "error" {
+			upstreamCode = code
+		}
+		if strings.HasSuffix(code, "_policy_rejected") || code == "policy_rejected" || code == "content_policy_violation" || code == "content_filter" {
+			upstreamCode, policy = code, true
+			break
+		}
 	}
 
+	idSuffix := requestIDSuffix(extractUpstreamRequestID(body, headers))
+
+	msg := fmt.Sprintf("factory upstream HTTP %d%s: %s", status, idSuffix, truncateText(string(body), 600))
+	if upstreamCode != "" && detail != "" {
+		msg = fmt.Sprintf("factory upstream HTTP %d (%s)%s: %s", status, upstreamCode, idSuffix, truncateText(detail, 500))
+	} else if detail != "" {
+		msg = fmt.Sprintf("factory upstream HTTP %d%s: %s", status, idSuffix, truncateText(detail, 500))
+	}
+
+	if policy || status == http.StatusForbidden {
+		return classifiedError{Code: "request_scoped", HTTPStatus: status, Message: msg, policyRejected: policy}
+	}
+	if status == http.StatusRequestEntityTooLarge {
+		return classifiedError{Code: "request_scoped", HTTPStatus: status, Message: formatTooLargeMessage(body, 0) + idSuffix}
+	}
 	switch upstreamCode {
-	case "content_policy_rejected", "reasoning_effort_policy_rejected", "invalid_request_error":
-		if upstreamCode == "content_policy_rejected" {
-			msg += " — Factory's usage policy check reads the whole conversation, so every request of a session carrying the refused text is rejected again. The plugin rewrites the fixed metadata of Claude Code, Codex, pi, omp and dsh; a refusal that survives it comes from text the agent itself repeats every turn (its system prompt, instruction files, skill list or tool descriptions). Turn skills, MCP servers and plugins off for this chat, then on again a few at a time, to find which."
-		}
-		return classifiedError{
-			Code:       "request_scoped",
-			HTTPStatus: http.StatusBadRequest,
-			Message:    msg,
-		}
+	case "invalid_request_error":
+		return classifiedError{Code: "request_scoped", HTTPStatus: status, Message: msg}
 	case "invalid_model_id":
 		return classifiedError{
 			Code:       "model_not_found",
@@ -430,8 +487,6 @@ func classifyUpstreamError(status int, body []byte) classifiedError {
 		return classifiedError{Code: "authentication_error", HTTPStatus: http.StatusUnauthorized, Message: msg}
 	case http.StatusPaymentRequired:
 		return classifiedError{Code: "credential_quota", HTTPStatus: http.StatusTooManyRequests, Message: msg, CredentialScoped: true}
-	case http.StatusForbidden:
-		return classifiedError{Code: "permission_error", HTTPStatus: http.StatusForbidden, Message: msg}
 	case http.StatusTooManyRequests:
 		return classifiedError{Code: "transient_rate_limit", HTTPStatus: http.StatusTooManyRequests, Message: msg}
 	case http.StatusNotFound:
@@ -479,80 +534,8 @@ func truncateText(s string, max int) string {
 	return s[:max] + "..."
 }
 
-// renamedInFull remembers the tool sets Factory refused until every tool was
-// renamed: its list of refused names grows without notice, so a request
-// refused for a name the alias table does not list yet is sent once more with
-// every tool renamed, and from then on for that set.
-var renamedInFull = struct {
-	mu    sync.Mutex
-	order []string
-	set   map[string]struct{}
-}{set: map[string]struct{}{}}
-
-func rememberedRenameInFull(key string) bool {
-	if key == "" {
-		return false
-	}
-	renamedInFull.mu.Lock()
-	defer renamedInFull.mu.Unlock()
-	_, ok := renamedInFull.set[key]
-	return ok
-}
-
-func rememberRenameInFull(key string) {
-	if key == "" {
-		return
-	}
-	renamedInFull.mu.Lock()
-	defer renamedInFull.mu.Unlock()
-	if _, ok := renamedInFull.set[key]; ok {
-		for i, existing := range renamedInFull.order {
-			if existing == key {
-				renamedInFull.order = append(append(renamedInFull.order[:i], renamedInFull.order[i+1:]...), key)
-				break
-			}
-		}
-		return
-	}
-	renamedInFull.set[key] = struct{}{}
-	renamedInFull.order = append(renamedInFull.order, key)
-	for len(renamedInFull.order) > 256 {
-		oldest := renamedInFull.order[0]
-		renamedInFull.order = renamedInFull.order[1:]
-		delete(renamedInFull.set, oldest)
-	}
-}
-
-// contentRefused reports Factory's usage policy check refusing what the
-// request says rather than who sent it: a 403 whose body carries
-// content_policy_rejected.
-func contentRefused(status int, body []byte) bool {
-	if status != http.StatusForbidden {
-		return false
-	}
-	value, err := decodeJSON(body)
-	if err != nil {
-		return false
-	}
-	parsed := objectOf(value)
-	if parsed == nil {
-		return false
-	}
-	if code, ok := stringAt(parsed, "code"); ok && code == "content_policy_rejected" {
-		return true
-	}
-	if inner := objectOf(parsed["error"]); inner != nil {
-		if code, ok := stringAt(inner, "code"); ok && code == "content_policy_rejected" {
-			return true
-		}
-	}
-	return false
-}
-
-// restoreResponseToolNames gives the caller its own tool names, and its own
-// tool arguments unwrapped, back in Factory's reply.
-func restoreResponseToolNames(prepared upstreamRequest, raw []byte, flavor string) []byte {
-	if len(prepared.Aliases) == 0 && len(prepared.Wrapped) == 0 {
+func unwrapAnthropicResponse(raw []byte, wrapped map[string]bool) []byte {
+	if len(wrapped) == 0 {
 		return raw
 	}
 	value, err := decodeJSON(raw)
@@ -560,31 +543,16 @@ func restoreResponseToolNames(prepared upstreamRequest, raw []byte, flavor strin
 		return raw
 	}
 	changed := false
-	if flavor == "anthropic" && len(prepared.Wrapped) > 0 {
-		if message := objectOf(value); message != nil {
-			for _, item := range arrayOf(message["content"]) {
-				block := objectOf(item)
-				if block == nil {
-					continue
-				}
-				if typ, _ := stringAt(block, "type"); typ != "tool_use" {
-					continue
-				}
-				name, _ := stringAt(block, "name")
-				if !prepared.Wrapped[name] {
-					continue
-				}
-				unwrapped, errUnwrap := unwrapAnthropicArgument(block["input"], name)
-				if errUnwrap != nil {
-					continue
-				}
-				block["input"] = unwrapped
-				changed = true
-			}
+	for _, item := range arrayOf(objectOf(value)["content"]) {
+		block := objectOf(item)
+		name, _ := stringAt(block, "name")
+		if typ, _ := stringAt(block, "type"); typ != "tool_use" || !wrapped[name] {
+			continue
 		}
-	}
-	if restoreToolNames(value, prepared.Aliases) {
-		changed = true
+		if unwrapped, ok := unwrapAnthropicArgument(block["input"]); ok {
+			block["input"] = unwrapped
+			changed = true
+		}
 	}
 	if !changed {
 		return raw
@@ -594,16 +562,4 @@ func restoreResponseToolNames(prepared upstreamRequest, raw []byte, flavor strin
 		return raw
 	}
 	return out
-}
-
-// dumpAdaptation writes the payload and the adapted body when
-// FACTORY_ADAPT_DUMP_DIR is set, so a refusal on a translated route can be
-// bisected against what Factory actually received.
-func dumpAdaptation(dir, flavor string, payload, body []byte) {
-	if dir == "" {
-		return
-	}
-	stamp := fmt.Sprintf("%s-%d", flavor, time.Now().UnixNano())
-	_ = os.WriteFile(dir+"/payload-"+stamp+".json", payload, 0o644)
-	_ = os.WriteFile(dir+"/body-"+stamp+".json", body, 0o644)
 }

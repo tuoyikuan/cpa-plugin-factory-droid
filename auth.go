@@ -1,8 +1,6 @@
 package main
 
 import (
-	"crypto/aes"
-	"crypto/cipher"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
@@ -12,9 +10,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
-	"os"
-	"os/exec"
-	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -26,19 +21,18 @@ const (
 	workosDeviceAuthorizeEndpoint = "https://api.workos.com/user_management/authorize/device"
 	factoryWhoamiEndpoint         = "https://api.factory.ai/api/cli/whoami"
 	factoryBillingLimitsEndpoint  = "https://api.factory.ai/api/billing/limits"
-	workosProdClientID            = "client_01HNM792M5G5G1A2THWPXKFMXB"
-	keychainServiceName           = "Factory CLI"
-	keychainAccountName           = "auth-encryption-key-security-cli"
-	keychainAuthRelPath           = ".factory/auth.v2.loginkeychain"
 	tokenRefreshSkewWindow        = 3 * time.Minute
 )
+
+// A fingerprint blocks reuse of the first-party OAuth client without supplying its ID.
+const firstPartyOAuthClientFingerprint = "0d51dd5fab9d2dca8abac7c46bc486d341e9f1027c2deb8da32bf2a2f49256a2"
 
 // factoryAuthFile is the JSON structure stored in auths/factory*.json.
 type factoryAuthFile struct {
 	Type          string `json:"type"`
 	OAuthProvider string `json:"oauth_provider,omitempty"`
-	Source        string `json:"source,omitempty"`        // "keychain" to sync with ~/.factory/auth.v2.loginkeychain
-	KeychainPath  string `json:"keychain_path,omitempty"` // optional custom path override
+	Source        string `json:"source,omitempty"`
+	OAuthClientID string `json:"oauth_client_id,omitempty"`
 	APIKey        string `json:"api_key,omitempty"`       // static fk-... key
 	AccessToken   string `json:"access_token,omitempty"`  // standalone WorkOS JWT
 	RefreshToken  string `json:"refresh_token,omitempty"` // standalone WorkOS refresh token
@@ -50,15 +44,6 @@ type factoryAuthFile struct {
 	Prefix        string `json:"prefix,omitempty"`
 	ProxyURL      string `json:"proxy_url,omitempty"`
 	Disabled      bool   `json:"disabled,omitempty"`
-}
-
-// localDroidCreds matches ~/.factory/auth.v2.loginkeychain decrypted JSON.
-type localDroidCreds struct {
-	AccessToken          string         `json:"access_token"`
-	RefreshToken         string         `json:"refresh_token"`
-	ActiveOrganizationID string         `json:"active_organization_id,omitempty"`
-	Whoami               *droidWhoami   `json:"whoami,omitempty"`
-	Extra                map[string]any `json:"-"`
 }
 
 type droidWhoami struct {
@@ -99,6 +84,7 @@ type factoryLimitWindow struct {
 }
 
 type workosDeviceStartResponse struct {
+	OAuthClientID           string `json:"-"`
 	DeviceCode              string `json:"device_code"`
 	UserCode                string `json:"user_code"`
 	VerificationURI         string `json:"verification_uri"`
@@ -118,21 +104,12 @@ type resolvedCreds struct {
 type cachedTokenPair struct {
 	AccessToken  string
 	RefreshToken string
-	UpdatedAt    time.Time
 }
 
 var (
-	keychainMu      sync.Mutex
-	cachedAESKey    []byte
-	cachedFileMtime time.Time
-	cachedFileSize  int64
-	cachedFilePath  string
-	cachedLocal     *localDroidCreds
-	cachedRawMap    map[string]any
-
-	// standaloneMu serializes single-use WorkOS refresh token rotations for standalone auth files.
+	// standaloneMu serializes single-use WorkOS refresh token rotations.
 	standaloneMu         sync.Mutex
-	standaloneTokenCache = map[string]cachedTokenPair{}
+	standaloneTokenCache = map[[sha256.Size]byte]cachedTokenPair{}
 )
 
 func isFactoryAuthFile(cfg factoryAuthFile, reqProvider string) bool {
@@ -202,175 +179,37 @@ func parseJWTExpiryAndOrg(token string) (time.Time, string) {
 	return exp, org
 }
 
-func defaultKeychainFilePath(custom string) (string, error) {
-	if p := strings.TrimSpace(custom); p != "" {
-		return p, nil
+func configuredOAuthClientID() (string, error) {
+	clientID := currentPluginConfig().OAuthClientID
+	if clientID == "" {
+		return "", errors.New("factory: OAuth is disabled; configure oauth_client_id with an operator-owned, Factory-authorized client ID or use an fk- API key")
 	}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return "", fmt.Errorf("factory: resolve home dir: %w", err)
+	sum := sha256.Sum256([]byte(clientID))
+	if hex.EncodeToString(sum[:]) == firstPartyOAuthClientFingerprint {
+		return "", errors.New("factory: the Factory Droid CLI OAuth client ID cannot be used; configure an operator-owned, Factory-authorized client ID")
 	}
-	return filepath.Join(home, keychainAuthRelPath), nil
-}
-
-func loadMacKeychainAESKeyLocked() ([]byte, error) {
-	if len(cachedAESKey) == 32 {
-		return cachedAESKey, nil
-	}
-	out, err := exec.Command("security", "find-generic-password", "-s", keychainServiceName, "-a", keychainAccountName, "-w").Output()
-	if err != nil {
-		return nil, fmt.Errorf("factory: read macOS keychain encryption key: %w", err)
-	}
-	key, err := base64.StdEncoding.DecodeString(strings.TrimSpace(string(out)))
-	if err != nil || len(key) != 32 {
-		return nil, fmt.Errorf("factory: invalid keychain AES key length (%d)", len(key))
-	}
-	cachedAESKey = key
-	return cachedAESKey, nil
-}
-
-func decryptDroidBlob(raw string, key []byte) ([]byte, error) {
-	parts := strings.Split(strings.TrimSpace(raw), ":")
-	if len(parts) != 3 {
-		return nil, errors.New("factory: invalid encrypted keychain blob format")
-	}
-	iv, err := base64.StdEncoding.DecodeString(parts[0])
-	if err != nil {
-		return nil, fmt.Errorf("factory: decode iv: %w", err)
-	}
-	tag, err := base64.StdEncoding.DecodeString(parts[1])
-	if err != nil {
-		return nil, fmt.Errorf("factory: decode tag: %w", err)
-	}
-	ct, err := base64.StdEncoding.DecodeString(parts[2])
-	if err != nil {
-		return nil, fmt.Errorf("factory: decode ciphertext: %w", err)
-	}
-	block, err := aes.NewCipher(key)
-	if err != nil {
-		return nil, err
-	}
-	if len(iv) == 0 {
-		return nil, errors.New("factory: empty iv")
-	}
-	gcm, err := cipher.NewGCMWithNonceSize(block, len(iv))
-	if err != nil {
-		return nil, err
-	}
-	combined := make([]byte, 0, len(ct)+len(tag))
-	combined = append(combined, ct...)
-	combined = append(combined, tag...)
-	return gcm.Open(nil, iv, combined, nil)
-}
-
-func encryptDroidBlob(plain []byte, key []byte) (string, error) {
-	block, err := aes.NewCipher(key)
-	if err != nil {
-		return "", err
-	}
-	// Factory CLI uses 16-byte IV with AES-256-GCM.
-	const ivLen = 16
-	gcm, err := cipher.NewGCMWithNonceSize(block, ivLen)
-	if err != nil {
-		return "", err
-	}
-	iv := make([]byte, ivLen)
-	if _, err := rand.Read(iv); err != nil {
-		return "", err
-	}
-	sealed := gcm.Seal(nil, iv, plain, nil)
-	tagSize := gcm.Overhead()
-	ct := sealed[:len(sealed)-tagSize]
-	tag := sealed[len(sealed)-tagSize:]
-	return base64.StdEncoding.EncodeToString(iv) + ":" +
-		base64.StdEncoding.EncodeToString(tag) + ":" +
-		base64.StdEncoding.EncodeToString(ct), nil
-}
-
-func readLocalKeychainCredsLocked(path string) (*localDroidCreds, map[string]any, error) {
-	info, err := os.Stat(path)
-	if err != nil {
-		return nil, nil, fmt.Errorf("factory: stat local auth file: %w", err)
-	}
-	if cachedLocal != nil && cachedFilePath == path && cachedFileMtime.Equal(info.ModTime()) && cachedFileSize == info.Size() {
-		return cachedLocal, cachedRawMap, nil
-	}
-	key, err := loadMacKeychainAESKeyLocked()
-	if err != nil {
-		return nil, nil, err
-	}
-	rawBytes, err := os.ReadFile(path)
-	if err != nil {
-		return nil, nil, fmt.Errorf("factory: read local auth file: %w", err)
-	}
-	plain, err := decryptDroidBlob(string(rawBytes), key)
-	if err != nil {
-		return nil, nil, fmt.Errorf("factory: decrypt local auth file: %w", err)
-	}
-	var creds localDroidCreds
-	if err := json.Unmarshal(plain, &creds); err != nil {
-		return nil, nil, fmt.Errorf("factory: parse local auth json: %w", err)
-	}
-	var rawMap map[string]any
-	if err := json.Unmarshal(plain, &rawMap); err != nil {
-		rawMap = map[string]any{}
-	}
-	cachedLocal = &creds
-	cachedRawMap = rawMap
-	cachedFilePath = path
-	cachedFileMtime = info.ModTime()
-	cachedFileSize = info.Size()
-	return cachedLocal, cachedRawMap, nil
-}
-
-func writeLocalKeychainCredsLocked(path string, rawMap map[string]any, accessToken, refreshToken string) error {
-	key, err := loadMacKeychainAESKeyLocked()
-	if err != nil {
-		return err
-	}
-	if rawMap == nil {
-		rawMap = map[string]any{}
-	}
-	rawMap["access_token"] = accessToken
-	if refreshToken != "" {
-		rawMap["refresh_token"] = refreshToken
-	}
-	plain, err := json.Marshal(rawMap)
-	if err != nil {
-		return err
-	}
-	enc, err := encryptDroidBlob(plain, key)
-	if err != nil {
-		return err
-	}
-	tmpPath := path + ".cpa.tmp"
-	if err := os.WriteFile(tmpPath, []byte(enc), 0o600); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpPath, path); err != nil {
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	cachedLocal = nil
-	cachedRawMap = nil
-	return nil
+	return clientID, nil
 }
 
 func workosStartDeviceFlow(hostCallbackID string) (workosDeviceStartResponse, error) {
+	clientID, err := configuredOAuthClientID()
+	if err != nil {
+		return workosDeviceStartResponse{}, err
+	}
 	form := url.Values{
-		"client_id": {workosProdClientID},
+		"client_id": {clientID},
 	}
 	headers := http.Header{
 		"Content-Type": {"application/x-www-form-urlencoded"},
 		"Accept":       {"application/json"},
-		"User-Agent":   {droidUserAgent},
+		"User-Agent":   {pluginUserAgent()},
 	}
 	resp, err := hostHTTPDo(hostCallbackID, http.MethodPost, workosDeviceAuthorizeEndpoint, headers, []byte(form.Encode()))
 	if err != nil {
 		return workosDeviceStartResponse{}, fmt.Errorf("factory: workos device authorize failed: %w", err)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return workosDeviceStartResponse{}, fmt.Errorf("factory: workos device authorize returned HTTP %d: %s", resp.StatusCode, truncateText(string(resp.Body), 240))
+		return workosDeviceStartResponse{}, fmt.Errorf("factory: workos device authorize returned HTTP %d", resp.StatusCode)
 	}
 	var parsed workosDeviceStartResponse
 	if err := json.Unmarshal(resp.Body, &parsed); err != nil || strings.TrimSpace(parsed.DeviceCode) == "" {
@@ -382,30 +221,36 @@ func workosStartDeviceFlow(hostCallbackID string) (workosDeviceStartResponse, er
 	if parsed.Interval <= 0 {
 		parsed.Interval = 5
 	}
+	parsed.OAuthClientID = clientID
 	return parsed, nil
 }
 
-func workosPollDeviceFlow(hostCallbackID, deviceCode string) (status, accessToken, refreshToken, errMsg string, err error) {
+func workosPollDeviceFlow(hostCallbackID, deviceCode, loginClientID string) (status, accessToken, refreshToken, errMsg string, err error) {
+	clientID, configErr := configuredOAuthClientID()
+	if configErr != nil {
+		return "", "", "", "", configErr
+	}
+	if loginClientID != clientID {
+		return "", "", "", "", errors.New("factory: login session does not match oauth_client_id; start a new OAuth login")
+	}
 	form := url.Values{
 		"grant_type":  {"urn:ietf:params:oauth:grant-type:device_code"},
 		"device_code": {deviceCode},
-		"client_id":   {workosProdClientID},
+		"client_id":   {clientID},
 	}
 	headers := http.Header{
 		"Content-Type": {"application/x-www-form-urlencoded"},
 		"Accept":       {"application/json"},
-		"User-Agent":   {droidUserAgent},
+		"User-Agent":   {pluginUserAgent()},
 	}
 	resp, errHTTP := hostHTTPDo(hostCallbackID, http.MethodPost, workosAuthEndpoint, headers, []byte(form.Encode()))
 	if errHTTP != nil {
 		return "", "", "", "", fmt.Errorf("factory: workos device poll failed: %w", errHTTP)
 	}
 	var parsed struct {
-		AccessToken      string `json:"access_token"`
-		RefreshToken     string `json:"refresh_token"`
-		Error            string `json:"error"`
-		ErrorDescription string `json:"error_description"`
-		Message          string `json:"message"`
+		AccessToken  string `json:"access_token"`
+		RefreshToken string `json:"refresh_token"`
+		Error        string `json:"error"`
 	}
 	_ = json.Unmarshal(resp.Body, &parsed)
 
@@ -416,37 +261,39 @@ func workosPollDeviceFlow(hostCallbackID, deviceCode string) (status, accessToke
 	errCode := strings.ToLower(strings.TrimSpace(parsed.Error))
 	switch errCode {
 	case "authorization_pending", "slow_down":
-		return "pending", "", "", "", nil
+		if resp.StatusCode == http.StatusBadRequest || (resp.StatusCode == http.StatusTooManyRequests && errCode == "slow_down") {
+			return "pending", "", "", "", nil
+		}
 	case "expired_token":
 		return "error", "", "", "Login code expired. Please start a new Factory login.", nil
 	case "access_denied":
 		return "error", "", "", "Factory authorization was denied by user.", nil
 	}
 
-	detail := firstNonEmpty(parsed.ErrorDescription, parsed.Message, parsed.Error, truncateText(string(resp.Body), 240))
-	return "error", "", "", fmt.Sprintf("WorkOS error (HTTP %d): %s", resp.StatusCode, detail), nil
+	return "error", "", "", fmt.Sprintf("WorkOS error (HTTP %d)", resp.StatusCode), nil
 }
 
-func fetchFactoryWhoami(hostCallbackID, bearerToken string, isAPIKey bool) (*droidWhoami, error) {
+func factoryAccountHeaders(bearerToken, orgID string) http.Header {
 	headers := http.Header{
-		"Authorization":             {"Bearer " + strings.TrimSpace(bearerToken)},
-		"Accept":                    {"application/json"},
-		"User-Agent":                {droidUserAgent},
-		"X-Factory-Client":          {"cli"},
-		"X-Client-Version":          {droidClientVersion},
-		"X-Factory-Whoami-Extended": {"true"},
+		"Authorization": {"Bearer " + strings.TrimSpace(bearerToken)},
+		"Accept":        {"application/json"},
+		"User-Agent":    {pluginUserAgent()},
 	}
-	if !isAPIKey {
-		if _, orgID := parseJWTExpiryAndOrg(bearerToken); orgID != "" {
-			headers.Set("X-Factory-Org-Id", orgID)
-		}
+	if orgID = strings.TrimSpace(orgID); orgID != "" {
+		headers.Set("X-Factory-Org-Id", orgID)
 	}
+	return headers
+}
+
+func fetchFactoryWhoami(hostCallbackID, bearerToken string) (*droidWhoami, error) {
+	_, orgID := parseJWTExpiryAndOrg(bearerToken)
+	headers := factoryAccountHeaders(bearerToken, orgID)
 	resp, err := hostHTTPDo(hostCallbackID, http.MethodGet, factoryWhoamiEndpoint, headers, nil)
 	if err != nil {
 		return nil, fmt.Errorf("factory: whoami request failed: %w", err)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("factory: whoami returned HTTP %d: %s", resp.StatusCode, truncateText(string(resp.Body), 240))
+		return nil, fmt.Errorf("factory: whoami returned HTTP %d", resp.StatusCode)
 	}
 	var whoami droidWhoami
 	if err := json.Unmarshal(resp.Body, &whoami); err != nil {
@@ -455,69 +302,66 @@ func fetchFactoryWhoami(hostCallbackID, bearerToken string, isAPIKey bool) (*dro
 	return &whoami, nil
 }
 
-func fetchFactoryBillingLimits(hostCallbackID string, creds resolvedCreds) (*factoryBillingLimits, int, error) {
-	headers := http.Header{
-		"Authorization":    {"Bearer " + strings.TrimSpace(creds.BearerToken)},
-		"Accept":           {"application/json"},
-		"User-Agent":       {droidUserAgent},
-		"X-Factory-Client": {"cli"},
-		"X-Client-Version": {droidClientVersion},
+func fetchFactoryBillingLimits(hostCallbackID string, creds resolvedCreds) (*factoryBillingLimits, error) {
+	orgID := creds.OrgID
+	if creds.IsAPIKey {
+		orgID = ""
 	}
-	if !creds.IsAPIKey && strings.TrimSpace(creds.OrgID) != "" {
-		headers.Set("X-Factory-Org-Id", strings.TrimSpace(creds.OrgID))
-	}
+	headers := factoryAccountHeaders(creds.BearerToken, orgID)
 	resp, err := hostHTTPDo(hostCallbackID, http.MethodGet, factoryBillingLimitsEndpoint, headers, nil)
 	if err != nil {
-		return nil, 0, fmt.Errorf("factory: billing limits request failed: %w", err)
+		return nil, fmt.Errorf("factory: billing limits request failed: %w", err)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, resp.StatusCode, fmt.Errorf("factory: billing limits returned HTTP %d: %s", resp.StatusCode, truncateText(string(resp.Body), 240))
+		return nil, fmt.Errorf("factory: billing limits returned HTTP %d", resp.StatusCode)
 	}
 	var limits factoryBillingLimits
 	if err := json.Unmarshal(resp.Body, &limits); err != nil {
-		return nil, resp.StatusCode, fmt.Errorf("factory: parse billing limits response: %w", err)
+		return nil, fmt.Errorf("factory: parse billing limits response: %w", err)
 	}
-	return &limits, resp.StatusCode, nil
+	return &limits, nil
 }
 
-func workosRefreshTokens(hostCallbackID, refreshToken string) (newAccess string, newRefresh string, statusCode int, err error) {
+func workosRefreshTokens(hostCallbackID, clientID, refreshToken string) (newAccess, newRefresh string, err error) {
 	form := url.Values{
 		"grant_type":    {"refresh_token"},
 		"refresh_token": {refreshToken},
-		"client_id":     {workosProdClientID},
+		"client_id":     {clientID},
 	}
 	headers := http.Header{
 		"Content-Type": {"application/x-www-form-urlencoded"},
 		"Accept":       {"application/json"},
-		"User-Agent":   {droidUserAgent},
+		"User-Agent":   {pluginUserAgent()},
 	}
 	resp, err := hostHTTPDo(hostCallbackID, http.MethodPost, workosAuthEndpoint, headers, []byte(form.Encode()))
 	if err != nil {
-		return "", "", 0, fmt.Errorf("factory: workos refresh request failed: %w", err)
+		return "", "", fmt.Errorf("factory: workos refresh request failed: %w", err)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", "", resp.StatusCode, fmt.Errorf("factory: workos refresh returned HTTP %d: %s", resp.StatusCode, truncateText(string(resp.Body), 240))
+		return "", "", fmt.Errorf("factory: workos refresh returned HTTP %d", resp.StatusCode)
 	}
 	var parsed struct {
 		AccessToken  string `json:"access_token"`
 		RefreshToken string `json:"refresh_token"`
 	}
 	if err := json.Unmarshal(resp.Body, &parsed); err != nil || strings.TrimSpace(parsed.AccessToken) == "" {
-		return "", "", resp.StatusCode, errors.New("factory: invalid workos refresh response")
+		return "", "", errors.New("factory: invalid workos refresh response")
 	}
 	if strings.TrimSpace(parsed.RefreshToken) == "" {
 		parsed.RefreshToken = refreshToken
 	}
-	return parsed.AccessToken, parsed.RefreshToken, resp.StatusCode, nil
+	return strings.TrimSpace(parsed.AccessToken), strings.TrimSpace(parsed.RefreshToken), nil
 }
 
-func tokenCacheKey(raw string) string {
-	sum := sha256.Sum256([]byte(raw))
-	return hex.EncodeToString(sum[:12])
+func tokenCacheKey(clientID, token string) [sha256.Size]byte {
+	return sha256.Sum256([]byte(clientID + "\x00" + token))
 }
 
-func resolveCredentials(authCfg factoryAuthFile, hostCallbackID string, forceRefresh bool) (resolvedCreds, *factoryAuthFile, error) {
+func resolveCredentials(authCfg factoryAuthFile, hostCallbackID string) (resolvedCreds, *factoryAuthFile, error) {
 	if key := strings.TrimSpace(authCfg.APIKey); key != "" {
+		if !strings.HasPrefix(key, "fk-") || len(key) <= len("fk-") {
+			return resolvedCreds{}, nil, errors.New("factory: api_key must be an fk- API key")
+		}
 		return resolvedCreds{
 			BearerToken: key,
 			BaseURL:     normalizeFactoryBaseURL(authCfg.BaseURL),
@@ -527,73 +371,28 @@ func resolveCredentials(authCfg factoryAuthFile, hostCallbackID string, forceRef
 	}
 
 	if strings.EqualFold(strings.TrimSpace(authCfg.Source), "keychain") {
-		path, err := defaultKeychainFilePath(authCfg.KeychainPath)
-		if err != nil {
-			return resolvedCreds{}, nil, err
-		}
-		keychainMu.Lock()
-		defer keychainMu.Unlock()
-
-		creds, rawMap, err := readLocalKeychainCredsLocked(path)
-		if err != nil {
-			return resolvedCreds{}, nil, err
-		}
-		exp, jwtOrg := parseJWTExpiryAndOrg(creds.AccessToken)
-		needsRefresh := forceRefresh || strings.TrimSpace(creds.AccessToken) == "" || (!exp.IsZero() && time.Now().UTC().Add(tokenRefreshSkewWindow).After(exp))
-		if needsRefresh {
-			// Force disk re-read first in case Factory.app / droid CLI already rotated the token.
-			cachedLocal = nil
-			creds, rawMap, err = readLocalKeychainCredsLocked(path)
-			if err != nil {
-				return resolvedCreds{}, nil, err
-			}
-			exp, jwtOrg = parseJWTExpiryAndOrg(creds.AccessToken)
-			stillNeeds := forceRefresh || strings.TrimSpace(creds.AccessToken) == "" || (!exp.IsZero() && time.Now().UTC().Add(tokenRefreshSkewWindow).After(exp))
-			if stillNeeds && strings.TrimSpace(creds.RefreshToken) != "" {
-				newAccess, newRefresh, _, errRefresh := workosRefreshTokens(hostCallbackID, creds.RefreshToken)
-				if errRefresh != nil {
-					return resolvedCreds{}, nil, errRefresh
-				}
-				if errSave := writeLocalKeychainCredsLocked(path, rawMap, newAccess, newRefresh); errSave != nil {
-					return resolvedCreds{}, nil, fmt.Errorf("factory: persist rotated keychain credentials: %w", errSave)
-				}
-				creds.AccessToken = newAccess
-				creds.RefreshToken = newRefresh
-				exp, jwtOrg = parseJWTExpiryAndOrg(newAccess)
-			}
-		}
-
-		orgID := strings.TrimSpace(authCfg.OrgID)
-		if orgID == "" {
-			orgID = strings.TrimSpace(creds.ActiveOrganizationID)
-		}
-		if orgID == "" && creds.Whoami != nil {
-			orgID = strings.TrimSpace(creds.Whoami.OrgID)
-		}
-		if orgID == "" {
-			orgID = jwtOrg
-		}
-		baseURL := strings.TrimSpace(authCfg.BaseURL)
-		if baseURL == "" && creds.Whoami != nil {
-			baseURL = strings.TrimSpace(creds.Whoami.PremBaseHostV2)
-		}
-		return resolvedCreds{
-			BearerToken: creds.AccessToken,
-			OrgID:       orgID,
-			BaseURL:     normalizeFactoryBaseURL(baseURL),
-			ExpiresAt:   exp,
-		}, nil, nil
+		return resolvedCreds{}, nil, errors.New("factory: Keychain credentials are not supported; use an fk- API key or complete a configured OAuth login")
 	}
-
-	// Standalone access_token / refresh_token file mode.
-	standaloneMu.Lock()
-	defer standaloneMu.Unlock()
 
 	token := strings.TrimSpace(authCfg.AccessToken)
 	refreshToken := strings.TrimSpace(authCfg.RefreshToken)
-	oldRefreshKey := ""
+	if token == "" && refreshToken == "" {
+		return resolvedCreds{}, nil, errors.New("factory: no credentials; use an fk- API key or complete a configured OAuth login")
+	}
+	clientID, err := configuredOAuthClientID()
+	if err != nil {
+		return resolvedCreds{}, nil, err
+	}
+	if strings.TrimSpace(authCfg.OAuthClientID) != clientID {
+		return resolvedCreds{}, nil, errors.New("factory: credentials do not match oauth_client_id; complete a new OAuth login")
+	}
+
+	standaloneMu.Lock()
+	defer standaloneMu.Unlock()
+
+	var oldRefreshKey [sha256.Size]byte
 	if refreshToken != "" {
-		oldRefreshKey = tokenCacheKey(refreshToken)
+		oldRefreshKey = tokenCacheKey(clientID, refreshToken)
 		if cached, ok := standaloneTokenCache[oldRefreshKey]; ok {
 			token = cached.AccessToken
 			refreshToken = cached.RefreshToken
@@ -602,24 +401,20 @@ func resolveCredentials(authCfg factoryAuthFile, hostCallbackID string, forceRef
 
 	exp, jwtOrg := parseJWTExpiryAndOrg(token)
 	var updatedCfg *factoryAuthFile
-	if (forceRefresh || token == "" || (!exp.IsZero() && time.Now().UTC().Add(tokenRefreshSkewWindow).After(exp))) && refreshToken != "" {
-		newAccess, newRefresh, _, errRefresh := workosRefreshTokens(hostCallbackID, refreshToken)
+	now := time.Now().UTC()
+	if (token == "" || (!exp.IsZero() && !now.Add(tokenRefreshSkewWindow).Before(exp))) && refreshToken != "" {
+		newAccess, newRefresh, errRefresh := workosRefreshTokens(hostCallbackID, clientID, refreshToken)
 		if errRefresh != nil {
 			return resolvedCreds{}, nil, errRefresh
 		}
 		token = newAccess
-		refreshToken = newRefresh
 		exp, jwtOrg = parseJWTExpiryAndOrg(token)
 
 		pair := cachedTokenPair{
 			AccessToken:  newAccess,
 			RefreshToken: newRefresh,
-			UpdatedAt:    time.Now().UTC(),
 		}
-		if oldRefreshKey != "" {
-			standaloneTokenCache[oldRefreshKey] = pair
-		}
-		standaloneTokenCache[tokenCacheKey(newRefresh)] = pair
+		standaloneTokenCache[oldRefreshKey] = pair
 
 		copyCfg := authCfg
 		copyCfg.Type = "factory"
@@ -628,8 +423,8 @@ func resolveCredentials(authCfg factoryAuthFile, hostCallbackID string, forceRef
 		copyCfg.RefreshToken = newRefresh
 		updatedCfg = &copyCfg
 	}
-	if token == "" {
-		return resolvedCreds{}, nil, errors.New("factory: missing api_key, access_token, or keychain source")
+	if !exp.IsZero() && !now.Before(exp) {
+		return resolvedCreds{}, nil, errors.New("factory: expired OAuth access token; complete a new OAuth login")
 	}
 	orgID := strings.TrimSpace(authCfg.OrgID)
 	if orgID == "" {
@@ -643,9 +438,9 @@ func resolveCredentials(authCfg factoryAuthFile, hostCallbackID string, forceRef
 	}, updatedCfg, nil
 }
 
-func buildFactoryAuthFileFromTokens(hostCallbackID, accessToken, refreshToken, customLabel, customBaseURL, customOrgID string) (string, factoryAuthFile, *droidWhoami) {
+func buildFactoryAuthFileFromTokens(hostCallbackID, accessToken, refreshToken, customLabel, customBaseURL, customOrgID, oauthClientID string) (string, factoryAuthFile, *droidWhoami) {
 	_, jwtOrg, jwtEmail, jwtSub := parseJWTClaims(accessToken)
-	whoami, _ := fetchFactoryWhoami(hostCallbackID, accessToken, false)
+	whoami, _ := fetchFactoryWhoami(hostCallbackID, accessToken)
 
 	orgID := strings.TrimSpace(customOrgID)
 	if orgID == "" && whoami != nil {
@@ -689,6 +484,7 @@ func buildFactoryAuthFileFromTokens(hostCallbackID, accessToken, refreshToken, c
 	cfg := factoryAuthFile{
 		Type:          "factory",
 		OAuthProvider: "factory",
+		OAuthClientID: oauthClientID,
 		AccessToken:   strings.TrimSpace(accessToken),
 		RefreshToken:  strings.TrimSpace(refreshToken),
 		OrgID:         orgID,

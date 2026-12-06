@@ -53,6 +53,8 @@ func upstreamFormatForFlavor(flavor string) sdktranslator.Format {
 		return sdktranslator.FormatClaude
 	case "responses":
 		return sdktranslator.FormatCodex
+	case "gemini":
+		return sdktranslator.FormatGemini
 	case "chat":
 		return sdktranslator.FormatOpenAI
 	default:
@@ -66,6 +68,8 @@ func isPassthroughFormat(clientFormat sdktranslator.Format, flavor string) bool 
 		return clientFormat == sdktranslator.FormatClaude
 	case "responses":
 		return clientFormat == sdktranslator.FormatOpenAIResponse || clientFormat == sdktranslator.FormatCodex
+	case "gemini":
+		return clientFormat == sdktranslator.FormatGemini
 	case "chat":
 		return clientFormat == sdktranslator.FormatOpenAI
 	default:

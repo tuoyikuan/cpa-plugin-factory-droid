@@ -4,32 +4,47 @@ on:
   push:
     tags:
       - 'v*'
+  workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
+
+env:
+  GO_VERSION: '1.26.10'
+  GO_LINUX_AMD64_SHA256: 'ccfe7ae822d2c2f41f4fe7c956199967a4dac22d0ee0d2b2bfdb440aab3b20c5'
 
 jobs:
   build-linux:
-    name: Build Linux (amd64 & arm64, Debian Bookworm glibc)
+    name: Build Linux (amd64 & arm64, Ubuntu 22.04 / GLIBC 2.35)
     runs-on: ubuntu-latest
     container:
-      image: golang:1.26.10-bookworm
+      image: ubuntu:22.04
     steps:
+      - name: Install toolchain and Go
+        shell: bash
+        run: |
+          set -euo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates curl git zip gcc binutils libc6-dev \
+            gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+          rm -rf /var/lib/apt/lists/*
+          curl -fsSL "https://go.dev/dl/go${GO_VERSION}.linux-amd64.tar.gz" -o /tmp/go.tgz
+          echo "${GO_LINUX_AMD64_SHA256}  /tmp/go.tgz" | sha256sum -c -
+          tar -C /usr/local -xzf /tmp/go.tgz
+          rm -f /tmp/go.tgz
+          echo "/usr/local/go/bin" >> "${GITHUB_PATH}"
+
       - name: Checkout
         uses: actions/checkout@v4
-
-      - name: Install zip and ARM64 cross toolchain
-        run: |
-          apt-get update
-          apt-get install -y --no-install-recommends zip gcc-aarch64-linux-gnu libc6-dev-arm64-cross
-          rm -rf /var/lib/apt/lists/*
 
       - name: Vet and test
         shell: bash
         run: |
           set -euo pipefail
           go vet ./...
-          go test ./...
+          go test -race ./...
 
       - name: Build and package linux/amd64 and linux/arm64
         shell: bash
@@ -37,7 +52,20 @@ jobs:
           set -euo pipefail
           VERSION="${GITHUB_REF_NAME#v}"
           VERSION="${VERSION#V}"
+          if [[ "${GITHUB_REF_TYPE:-}" != "tag" ]]; then
+            VERSION="0.5.0-dev"
+          fi
           mkdir -p dist
+
+          check_glibc() {
+            local so="$1"
+            local bad
+            bad="$(readelf -V "${so}" | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -uV | awk -F_ '{split($2,a,"."); if (a[1]>2 || (a[1]==2 && a[2]>35)) print}')"
+            if [[ -n "${bad}" ]]; then
+              echo "ERROR: ${so} requires GLIBC > 2.35: ${bad}" >&2
+              exit 1
+            fi
+          }
 
           build_target() {
             local goarch="$1"
@@ -53,7 +81,9 @@ jobs:
               go build -trimpath -buildvcs=false -buildmode=c-shared \
               -ldflags="-s -w -X main.pluginVersion=${VERSION}" \
               -o "${out_dir}/${id}.so" .
+            rm -f "${out_dir}/${id}.h"
             chmod 0755 "${out_dir}/${id}.so"
+            check_glibc "${out_dir}/${id}.so"
             zip -j "dist/${id}_${VERSION}_linux_${goarch}.zip" "${out_dir}/${id}.so"
           }
 
@@ -78,13 +108,21 @@ jobs:
       - name: Setup Go
         uses: actions/setup-go@v5
         with:
-          go-version: '1.26.x'
+          go-version: ${{ env.GO_VERSION }}
+
+      - name: Vet and test
+        run: |
+          go vet ./...
+          go test ./...
 
       - name: Build and package darwin/arm64 and darwin/amd64
         run: |
           set -euo pipefail
           VERSION="${GITHUB_REF_NAME#v}"
           VERSION="${VERSION#V}"
+          if [[ "${GITHUB_REF_TYPE:-}" != "tag" ]]; then
+            VERSION="0.5.0-dev"
+          fi
           mkdir -p dist
 
           id="factory-droid"
@@ -96,6 +134,7 @@ jobs:
             go build -trimpath -buildvcs=false -buildmode=c-shared \
             -ldflags="-s -w -X main.pluginVersion=${VERSION}" \
             -o "${out_arm}/${id}.dylib" .
+          rm -f "${out_arm}/${id}.h"
           chmod 0755 "${out_arm}/${id}.dylib"
           zip -j "dist/${id}_${VERSION}_darwin_arm64.zip" "${out_arm}/${id}.dylib"
 
@@ -107,6 +146,7 @@ jobs:
             go build -trimpath -buildvcs=false -buildmode=c-shared \
             -ldflags="-s -w -X main.pluginVersion=${VERSION}" \
             -o "${out_amd}/${id}.dylib" .
+          rm -f "${out_amd}/${id}.h"
           chmod 0755 "${out_amd}/${id}.dylib"
           zip -j "dist/${id}_${VERSION}_darwin_amd64.zip" "${out_amd}/${id}.dylib"
           ls -lh dist/
@@ -118,68 +158,12 @@ jobs:
           path: dist/*.zip
           if-no-files-found: error
 
-  build-windows:
-    name: Build Windows (amd64 & arm64, UCRT)
-    runs-on: ubuntu-latest
-    container:
-      image: golang:1.26.10-bookworm
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Install zip and llvm-mingw UCRT cross toolchain
-        shell: bash
-        run: |
-          set -euo pipefail
-          apt-get update
-          apt-get install -y --no-install-recommends zip curl xz-utils ca-certificates
-          rm -rf /var/lib/apt/lists/*
-          curl -fsSL "https://github.com/mstorsjo/llvm-mingw/releases/download/20261117/llvm-mingw-20261117-ucrt-ubuntu-22.04-x86_64.tar.xz" \
-            | tar -xJ -C /opt
-          ln -s /opt/llvm-mingw-20261117-ucrt-ubuntu-22.04-x86_64 /opt/llvm-mingw
-
-      - name: Build and package windows/amd64 and windows/arm64
-        shell: bash
-        run: |
-          set -euo pipefail
-          export PATH="/opt/llvm-mingw/bin:${PATH}"
-          VERSION="${GITHUB_REF_NAME#v}"
-          VERSION="${VERSION#V}"
-          mkdir -p dist
-
-          build_target() {
-            local goarch="$1"
-            local cc="$2"
-            local cflags="$3"
-            local arch_env="$4"
-
-            local id="factory-droid"
-            local out_dir="build/windows_${goarch}/${id}"
-            mkdir -p "${out_dir}"
-            echo "Building ${id} v${VERSION} for windows/${goarch}..."
-            env CGO_ENABLED=1 GOOS=windows GOARCH="${goarch}" CC="${cc}" CGO_CFLAGS="${cflags}" ${arch_env} \
-              go build -trimpath -buildvcs=false -buildmode=c-shared \
-              -ldflags="-s -w -X main.pluginVersion=${VERSION}" \
-              -o "${out_dir}/${id}.dll" .
-            echo "DLL imports for windows/${goarch}:"
-            llvm-objdump -p "${out_dir}/${id}.dll" | grep -i "DLL Name" || true
-            zip -j "dist/${id}_${VERSION}_windows_${goarch}.zip" "${out_dir}/${id}.dll"
-          }
-
-          build_target "amd64" "x86_64-w64-mingw32-clang" "-march=x86-64" "GOAMD64=v1"
-          build_target "arm64" "aarch64-w64-mingw32-clang" "-march=armv8-a" "GOARM64=v8.0"
-          ls -lh dist/
-
-      - name: Upload Windows artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: plugin-zips-windows
-          path: dist/*.zip
-          if-no-files-found: error
-
   release:
     name: Publish GitHub Release
-    needs: [build-linux, build-macos, build-windows]
+    permissions:
+      contents: write
+    if: github.ref_type == 'tag'
+    needs: [build-linux, build-macos]
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -204,10 +188,4 @@ jobs:
         run: |
           set -euo pipefail
           TAG="${GITHUB_REF_NAME}"
-          if gh release view "${TAG}" >/dev/null 2>&1; then
-            gh release upload "${TAG}" release-artifacts/* --clobber
-          else
-            gh release create "${TAG}" release-artifacts/* \
-              --title "${TAG}" \
-              --generate-notes
-          fi
+          gh release create "${TAG}" release-artifacts/* --verify-tag --title "${TAG}" --generate-notes

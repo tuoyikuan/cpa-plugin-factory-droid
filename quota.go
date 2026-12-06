@@ -23,13 +23,10 @@ func handleQuotaDescribe() ([]byte, bool) {
 
 func handleQuotaFetch(reqBytes []byte) ([]byte, bool) {
 	var req struct {
-		AuthIndex      string            `json:"auth_index"`
-		AuthID         string            `json:"auth_id"`
-		Provider       string            `json:"provider"`
-		StorageJSON    []byte            `json:"storage_json"`
-		Metadata       map[string]any    `json:"metadata"`
-		Attributes     map[string]string `json:"attributes"`
-		HostCallbackID string            `json:"host_callback_id"`
+		AuthIndex      string `json:"auth_index"`
+		AuthID         string `json:"auth_id"`
+		StorageJSON    []byte `json:"storage_json"`
+		HostCallbackID string `json:"host_callback_id"`
 	}
 	if err := json.Unmarshal(reqBytes, &req); err != nil {
 		return errorEnvelope("invalid_request", err.Error(), http.StatusBadRequest), false
@@ -44,28 +41,13 @@ func handleQuotaFetch(reqBytes []byte) ([]byte, bool) {
 			_ = json.Unmarshal(got.JSON, &cfg)
 		}
 	}
-	if cfg.Source == "" {
-		if src, ok := req.Metadata["source"].(string); ok {
-			cfg.Source = src
-		}
+	creds, updatedCfg, errCred := resolveCredentials(cfg, req.HostCallbackID)
+	if errCred != nil {
+		return errorEnvelope("authentication_error", errCred.Error(), http.StatusUnauthorized), false
 	}
+	persistRotatedAuthIfNeeded(req.AuthID, updatedCfg)
 
-	var limits *factoryBillingLimits
-	var errFetch error
-	for attempt := 0; attempt < 2; attempt++ {
-		creds, updatedCfg, errCred := resolveCredentials(cfg, req.HostCallbackID, attempt > 0)
-		if errCred != nil {
-			return errorEnvelope("authentication_error", errCred.Error(), http.StatusUnauthorized), false
-		}
-		persistRotatedAuthIfNeeded(req.AuthID, updatedCfg)
-
-		var statusCode int
-		limits, statusCode, errFetch = fetchFactoryBillingLimits(req.HostCallbackID, creds)
-		if errFetch != nil && statusCode == http.StatusUnauthorized && attempt == 0 && !creds.IsAPIKey {
-			continue
-		}
-		break
-	}
+	limits, errFetch := fetchFactoryBillingLimits(req.HostCallbackID, creds)
 	if errFetch != nil {
 		return errorEnvelope("quota_fetch_failed", errFetch.Error(), http.StatusBadGateway), false
 	}
