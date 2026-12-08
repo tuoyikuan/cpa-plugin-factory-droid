@@ -26,10 +26,15 @@ func TestOpenCodeSessionAffinityAndPromptCacheKey(t *testing.T) {
 
 func TestGeminiOrderedBodyAndNoSampling(t *testing.T) {
 	raw := []byte(`{
-		"tools":[{"functionDeclarations":[{"name":"read","description":"Read file"}]}],
+		"tools":[{"functionDeclarations":[{"name":"read","description":"Read file from the harness"}]}],
+		"toolConfig":{"functionCallingConfig":{"mode":"ANY","allowedFunctionNames":["read"]}},
 		"generationConfig":{"temperature":0.7,"topP":0.95,"topK":40,"maxOutputTokens":1024},
 		"systemInstruction":{"role":"user","parts":[{"text":"You are OpenCode, the best coding agent on the planet."}]},
-		"contents":[{"role":"user","parts":[{"text":"hello"}]}]
+		"contents":[
+			{"role":"user","parts":[{"text":"hello"}]},
+			{"role":"model","parts":[{"functionCall":{"name":"read","args":{"path":"README.md"}}}]},
+			{"role":"user","parts":[{"functionResponse":{"name":"read","response":{"output":"You are opencode, an interactive CLI tool that helps users with software engineering tasks."}}}]}
+		]
 	}`)
 
 	prepared, err := prepareUpstreamBody("gemini", raw, "gemini-4-neon", true, false)
@@ -53,11 +58,58 @@ func TestGeminiOrderedBodyAndNoSampling(t *testing.T) {
 	if gc["maxOutputTokens"] == nil {
 		t.Fatalf("expected maxOutputTokens preserved: %v", gc)
 	}
-	if got := at(t, parsed, "systemInstruction", "parts", 0, "text"); got != "You are OpenCode, the best coding agent on the planet." {
-		t.Fatalf("Gemini instruction text changed: %v", got)
+	if got := at(t, parsed, "systemInstruction", "parts", 0, "text"); got != droidLine {
+		t.Fatalf("Gemini instruction opening = %v, want droid's line", got)
+	}
+	if got := at(t, parsed, "systemInstruction", "parts", 1, "text"); got != "You are a coding agent." {
+		t.Fatalf("Gemini instruction text = %v, want adapted identity", got)
 	}
 	if role := at(t, parsed, "systemInstruction", "role"); role != nil {
 		t.Fatalf("unexpected Gemini instruction role: %v", role)
+	}
+	if got := at(t, parsed, "tools", 0, "functionDeclarations", 0, "name"); got != "Read" {
+		t.Fatalf("Gemini tool name = %v, want Read", got)
+	}
+	if got := at(t, parsed, "tools", 0, "functionDeclarations", 0, "description"); got != "Read file from the runtime" {
+		t.Fatalf("Gemini tool description = %v", got)
+	}
+	if got := at(t, parsed, "toolConfig", "functionCallingConfig", "allowedFunctionNames", 0); got != "Read" {
+		t.Fatalf("Gemini allowedFunctionNames = %v, want Read", got)
+	}
+	if got := at(t, parsed, "contents", 1, "parts", 0, "functionCall", "name"); got != "Read" {
+		t.Fatalf("Gemini history functionCall name = %v, want Read", got)
+	}
+	if got := at(t, parsed, "contents", 2, "parts", 0, "functionResponse", "name"); got != "Read" {
+		t.Fatalf("Gemini history functionResponse name = %v, want Read", got)
+	}
+	fnOut, _ := at(t, parsed, "contents", 2, "parts", 0, "functionResponse", "response", "output").(string)
+	if !strings.HasPrefix(fnOut, quotedToolPrefix) || strings.Contains(fnOut, "You are opencode, an interactive CLI tool") {
+		t.Fatalf("Gemini functionResponse was not losslessly quoted: %q", fnOut)
+	}
+	if prepared.Aliases["Read"] != "read" {
+		t.Fatalf("Gemini aliases = %v, want Read -> read", prepared.Aliases)
+	}
+
+	// Re-preparing an adapted Gemini body is idempotent.
+	second, err := prepareUpstreamBody("gemini", prepared.Body, "gemini-4-neon", true, false)
+	if err != nil {
+		t.Fatalf("re-prepare(gemini) failed: %v", err)
+	}
+	if string(second.Body) != bodyStr {
+		t.Fatalf("Gemini adaptation is not idempotent:\nfirst:  %s\nsecond: %s", bodyStr, second.Body)
+	}
+
+	// Non-stream and SSE replies restore the caller's Gemini functionCall name
+	// without rewriting its arguments.
+	reply := []byte(`{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"Read","args":{"name":"Read"}}}]}}]}`)
+	restored := restoreToolNamesInBody(reply, prepared.Aliases)
+	if !strings.Contains(string(restored), `"functionCall":{"args":{"name":"Read"},"name":"read"}`) {
+		t.Fatalf("Gemini reply restoration failed: %s", restored)
+	}
+	streamLine := []byte("data: " + string(reply) + "\n")
+	emitted := newNameStream(prepared.Aliases).line(streamLine)
+	if len(emitted) != 1 || !strings.Contains(string(emitted[0]), `"name":"read"`) || !strings.Contains(string(emitted[0]), `"args":{"name":"Read"}`) {
+		t.Fatalf("Gemini stream restoration failed: %q", emitted)
 	}
 }
 

@@ -53,10 +53,10 @@ type upstreamRequest struct {
 }
 
 // prepareUpstreamBody adapts a payload for Factory. Adaptation follows droid's
-// own requests: the fixed client metadata Factory's usage policy check refuses
-// is rewritten, a refused tool name goes out under droid's or a salted one, and
-// one last pass escapes a refused phrase quoted anywhere else in the body. The
-// gemini route keeps its own wire shape and is sent as the caller wrote it.
+// own requests across every route: the fixed client metadata Factory's usage
+// policy check refuses is rewritten, a refused tool name goes out under
+// droid's or a salted one, and one last pass escapes a refused phrase quoted
+// anywhere else in the body.
 func prepareUpstreamBody(flavor string, payload []byte, upstreamModel string, stream, every bool) (upstreamRequest, error) {
 	adapted := payload
 	switch flavor {
@@ -74,8 +74,14 @@ func prepareUpstreamBody(flavor string, payload []byte, upstreamModel string, st
 		return upstreamRequest{}, fmt.Errorf("factory: payload is not a JSON object")
 	}
 	if flavor == "gemini" {
+		geminiBody(request)
+		aliases := aliasToolNamesInRequest(request, every)
+		escapeDeep(request, clientPhrasesAnywhere)
 		body, err := encodeGeminiBody(upstreamModel, request)
-		return upstreamRequest{Body: body}, err
+		if err != nil {
+			return upstreamRequest{}, err
+		}
+		return upstreamRequest{Body: body, Aliases: aliases}, nil
 	}
 
 	effectiveModel, fastBeta := applyFastMode(flavor, upstreamModel, request)

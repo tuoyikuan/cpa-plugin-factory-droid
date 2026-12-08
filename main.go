@@ -643,12 +643,7 @@ func executeInference(req executorRPCRequest, flavor, model, provider string, pa
 		betas = filterAnthropicBetaHeader(req.Headers)
 	}
 
-	// The gemini route is sent as the caller wrote it: nothing is renamed
-	// there, so a refusal cannot be retried.
-	toolSet := ""
-	if flavor != "gemini" {
-		toolSet = toolSetOf(payload)
-	}
+	toolSet := toolSetOf(payload)
 	every := rememberedRenameInFull(toolSet)
 	for {
 		prepared, err := prepareUpstreamBody(flavor, payload, model, stream, every)

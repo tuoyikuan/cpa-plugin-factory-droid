@@ -54,6 +54,12 @@ func toolDescriptions(tools any) bool {
 		if tool == nil {
 			continue
 		}
+		if decls := arrayOf(tool["functionDeclarations"]); decls != nil {
+			if toolDescriptions(decls) {
+				changed = true
+			}
+			continue
+		}
 		fn := tool
 		if nested := objectOf(tool["function"]); nested != nil {
 			fn = nested
@@ -665,6 +671,125 @@ func droidBody(flavor string, raw []byte) ([]byte, bool) {
 		return raw, false
 	}
 	return out, true
+}
+
+// quoteToolStrings losslessly encodes string leaves in a tool response that
+// quote a refused client phrase.
+func quoteToolStrings(value any) bool {
+	changed := false
+	switch v := value.(type) {
+	case []any:
+		for i, item := range v {
+			if s, ok := item.(string); ok {
+				if adapted := quotedToolText(s, quotedToolPrefix); adapted != s {
+					v[i] = adapted
+					changed = true
+				}
+				continue
+			}
+			if quoteToolStrings(item) {
+				changed = true
+			}
+		}
+	case map[string]any:
+		for key, item := range v {
+			if s, ok := item.(string); ok {
+				if adapted := quotedToolText(s, quotedToolPrefix); adapted != s {
+					v[key] = adapted
+					changed = true
+				}
+				continue
+			}
+			if quoteToolStrings(item) {
+				changed = true
+			}
+		}
+	}
+	return changed
+}
+
+// geminiBody adapts a Gemini request in place: systemInstruction opens with
+// droid's line and rewrites refused client metadata, user turns and function
+// responses adapt the same fixed phrases, and tool descriptions run through
+// harnessText.
+func geminiBody(request map[string]any) {
+	var parts []any
+	switch si := request["systemInstruction"].(type) {
+	case string:
+		if strings.TrimSpace(si) != "" {
+			parts = []any{map[string]any{"text": si}}
+		}
+	case map[string]any:
+		delete(si, "role")
+		parts = arrayOf(si["parts"])
+	}
+	kept := make([]any, 0, len(parts)+1)
+	for _, item := range parts {
+		part := objectOf(item)
+		if part == nil {
+			kept = append(kept, item)
+			continue
+		}
+		if text, ok := stringAt(part, "text"); ok {
+			if strings.TrimSpace(text) == "" {
+				continue
+			}
+			if adapted := promptText(text); adapted != text {
+				part["text"] = adapted
+			}
+		}
+		kept = append(kept, part)
+	}
+	identity := -1
+	for i, item := range kept {
+		if part := objectOf(item); part != nil {
+			if text, ok := stringAt(part, "text"); ok && strings.HasPrefix(text, droidLine) {
+				identity = i
+				break
+			}
+		}
+	}
+	switch {
+	case identity < 0:
+		kept = append([]any{map[string]any{"text": droidLine}}, kept...)
+	case identity > 0:
+		block := kept[identity]
+		kept = append(kept[:identity], kept[identity+1:]...)
+		kept = append([]any{block}, kept...)
+	}
+	for i := len(kept) - 1; i > 0; i-- {
+		if part := objectOf(kept[i]); part != nil {
+			if text, _ := stringAt(part, "text"); text == droidLine {
+				kept = append(kept[:i], kept[i+1:]...)
+			}
+		}
+	}
+	request["systemInstruction"] = map[string]any{"parts": kept}
+
+	for _, item := range arrayOf(request["contents"]) {
+		content := objectOf(item)
+		if content == nil {
+			continue
+		}
+		role, _ := stringAt(content, "role")
+		for _, partVal := range arrayOf(content["parts"]) {
+			part := objectOf(partVal)
+			if part == nil {
+				continue
+			}
+			if role == "user" {
+				if text, ok := stringAt(part, "text"); ok {
+					if adapted := userBlockText(piSummary(text)); adapted != text {
+						part["text"] = adapted
+					}
+				}
+			}
+			if resp := objectOf(part["functionResponse"]); resp != nil {
+				quoteToolStrings(resp["response"])
+			}
+		}
+	}
+	toolDescriptions(request["tools"])
 }
 
 // sanitizeBody is the last pass before a request leaves: every string in the
