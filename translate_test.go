@@ -166,7 +166,7 @@ func TestCrossProtocolRequestMatrix(t *testing.T) {
 			if needsResp != wantTranslate {
 				t.Errorf("%s -> %s needsResp = %v, want %v", clientFmt, targetModel, needsResp, wantTranslate)
 			}
-			prepared, err := prepareUpstreamBody(flavor, translated, upstreamModel, true)
+			prepared, err := prepareUpstreamBody(flavor, translated, upstreamModel, true, false)
 			if err != nil {
 				t.Errorf("%s -> %s (%s) prepareUpstreamBody error: %v", clientFmt, targetModel, flavor, err)
 				continue
@@ -262,28 +262,29 @@ func TestStreamTranslationCrossProtocolPreservesToolCall(t *testing.T) {
 	if err != nil || !needsResp {
 		t.Fatalf("translateInboundRequest failed: needsResp=%v err=%v", needsResp, err)
 	}
-	prepared, err := prepareUpstreamBody(flavor, translated, upstreamModel, true)
+	prepared, err := prepareUpstreamBody(flavor, translated, upstreamModel, true, false)
 	if err != nil {
 		t.Fatalf("prepareUpstreamBody failed: %v", err)
 	}
-	if name := at(t, decodeObject(t, prepared.Body), "tools", 0, "name"); name != "Bash" {
-		t.Fatalf("upstream tool name = %v, want Bash", name)
+	if name := at(t, decodeObject(t, prepared.Body), "tools", 0, "name"); name != "Execute" {
+		t.Fatalf("upstream tool name = %v, want the alias Execute", name)
 	}
 
 	translator := newStreamTranslator(sdktranslator.FormatClaude, flavor, "factory/gpt-6.1-sol", claudeReq, prepared.Body)
+	names := newNameStream(prepared.Aliases)
 
 	upstreamLines := []string{
 		"event: response.created\n",
 		"data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-6.1-sol\"}}\n",
 		"\n",
 		"event: response.output_item.added\n",
-		"data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_1\",\"name\":\"Bash\",\"arguments\":\"\"}}\n",
+		"data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_1\",\"name\":\"Execute\",\"arguments\":\"\"}}\n",
 		"\n",
 		"event: response.function_call_arguments.delta\n",
 		"data: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":0,\"delta\":\"{\\\"command\\\":\\\"ls\\\"}\"}\n",
 		"\n",
 		"event: response.output_item.done\n",
-		"data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_1\",\"name\":\"Bash\",\"arguments\":\"{\\\"command\\\":\\\"ls\\\"}\"}}\n",
+		"data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_1\",\"name\":\"Execute\",\"arguments\":\"{\\\"command\\\":\\\"ls\\\"}\"}}\n",
 		"\n",
 		"event: response.completed\n",
 		"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"status\":\"completed\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}}\n",
@@ -292,8 +293,10 @@ func TestStreamTranslationCrossProtocolPreservesToolCall(t *testing.T) {
 
 	var emitted strings.Builder
 	for _, raw := range upstreamLines {
-		for _, tr := range translator.line([]byte(raw)) {
-			emitted.Write(tr)
+		for _, restored := range rewriteStreamLine(nil, names, []byte(raw)) {
+			for _, tr := range translator.line(restored) {
+				emitted.Write(tr)
+			}
 		}
 	}
 	for _, tr := range translator.finish() {
@@ -319,7 +322,7 @@ func TestStreamTranslationOpenAIChatToClaude(t *testing.T) {
 	if err != nil || !needsResp {
 		t.Fatalf("translateInboundRequest failed: needsResp=%v err=%v", needsResp, err)
 	}
-	prepared, err := prepareUpstreamBody(flavor, translated, upstreamModel, true)
+	prepared, err := prepareUpstreamBody(flavor, translated, upstreamModel, true, false)
 	if err != nil {
 		t.Fatalf("prepareUpstreamBody failed: %v", err)
 	}

@@ -8,33 +8,6 @@ import (
 
 var geminiKeyOrder = []string{"model", "contents", "systemInstruction", "tools", "generationConfig"}
 
-// Factory Chat expects a string for its opening system message.
-func normalizeChatSystemMessage(request map[string]any) {
-	messages := arrayOf(request["messages"])
-	if len(messages) == 0 {
-		return
-	}
-	first := objectOf(messages[0])
-	if role, _ := stringAt(first, "role"); role != "system" {
-		return
-	}
-	parts := arrayOf(first["content"])
-	if len(parts) == 0 {
-		return
-	}
-	texts := make([]string, 0, len(parts))
-	for _, item := range parts {
-		part := objectOf(item)
-		typ, _ := stringAt(part, "type")
-		text, ok := stringAt(part, "text")
-		if typ != "text" || !ok || len(part) != 2 {
-			return
-		}
-		texts = append(texts, text)
-	}
-	first["content"] = strings.Join(texts, "\n")
-}
-
 // Factory Gemini routes by the first key on large request bodies and uses
 // the Accept header, rather than a JSON stream field, to select streaming.
 func encodeGeminiBody(upstreamModel string, request map[string]any) ([]byte, error) {

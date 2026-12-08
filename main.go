@@ -556,7 +556,7 @@ func handleExecute(reqBytes []byte) ([]byte, bool) {
 		return classifiedErrorEnvelope(*rejection), false
 	}
 
-	payloadOut := unwrapAnthropicResponse(resp.Body, prepared.Wrapped)
+	payloadOut := restoreToolNamesInBody(unwrapAnthropicResponse(resp.Body, prepared.Wrapped), prepared.Aliases)
 	if needsRespTranslation {
 		payloadOut = translateNonStreamResponse(clientFormat, flavor, req.Model, req.Payload, prepared.Body, payloadOut)
 	} else if flavor == "responses" && strings.EqualFold(strings.TrimSpace(req.Format), "codex") {
@@ -604,15 +604,19 @@ func handleExecuteStream(reqBytes []byte) ([]byte, bool) {
 		return classifiedErrorEnvelope(*rejection), false
 	}
 
-	var rewriter *schemaStream
+	var schema *schemaStream
 	if len(prepared.Wrapped) > 0 {
-		rewriter = newSchemaStream(prepared.Wrapped)
+		schema = newSchemaStream(prepared.Wrapped)
+	}
+	var names *nameStream
+	if len(prepared.Aliases) > 0 {
+		names = newNameStream(prepared.Aliases)
 	}
 	var translator *streamTranslator
 	if needsRespTranslation {
 		translator = newStreamTranslator(clientFormat, flavor, req.Model, req.Payload, prepared.Body)
 	}
-	go relayHostHTTPStream(streamID, req.StreamID, rewriter, translator)
+	go relayHostHTTPStream(streamID, req.StreamID, schema, names, translator)
 
 	return okEnvelope(map[string]any{
 		"headers": http.Header{"Content-Type": {"text/event-stream"}},
@@ -622,15 +626,9 @@ func handleExecuteStream(reqBytes []byte) ([]byte, bool) {
 func executeInference(req executorRPCRequest, flavor, model, provider string, payload []byte, stream bool,
 	send func(string, http.Header, []byte) (hostHTTPResponse, error),
 ) (upstreamRequest, hostHTTPResponse, *classifiedError) {
-	prepared, err := prepareUpstreamBody(flavor, payload, model, stream)
-	if err != nil {
-		return upstreamRequest{}, hostHTTPResponse{}, &classifiedError{Code: "request_scoped", HTTPStatus: http.StatusBadRequest, Message: err.Error()}
-	}
-	body, trimmed := trimAttachmentsForBudget(flavor, prepared.Body, currentPluginConfig().MaxBodyBytes)
-	prepared.Body = body
 	creds, updatedCfg, err := resolveCredentials(parseAuthCfgFromExec(req), req.HostCallbackID)
 	if err != nil {
-		return prepared, hostHTTPResponse{}, &classifiedError{Code: "authentication_error", HTTPStatus: http.StatusUnauthorized, Message: err.Error()}
+		return upstreamRequest{}, hostHTTPResponse{}, &classifiedError{Code: "authentication_error", HTTPStatus: http.StatusUnauthorized, Message: err.Error()}
 	}
 	persistRotatedAuthIfNeeded(req.AuthID, updatedCfg)
 	url := creds.BaseURL + endpointPathForFlavor(flavor)
@@ -639,15 +637,47 @@ func executeInference(req executorRPCRequest, flavor, model, provider string, pa
 	if bodySessionKey(req.Payload) != "" {
 		sessionPayload = req.Payload
 	}
+	sessionID := conversationSessionID(sessionPayload, req.Headers)
 	betas := ""
 	if flavor == "anthropic" {
 		betas = filterAnthropicBetaHeader(req.Headers)
-		if prepared.FastBeta {
-			betas = appendAnthropicBeta(betas, anthropicFastModeBeta)
-		}
 	}
-	headers := buildUpstreamHeaders(flavor, provider, creds, conversationSessionID(sessionPayload, req.Headers), stream, betas)
-	return sendInference(flavor, prepared, headers, url, trimmed, send)
+
+	// The gemini route is sent as the caller wrote it: nothing is renamed
+	// there, so a refusal cannot be retried.
+	toolSet := ""
+	if flavor != "gemini" {
+		toolSet = toolSetOf(payload)
+	}
+	every := rememberedRenameInFull(toolSet)
+	for {
+		prepared, err := prepareUpstreamBody(flavor, payload, model, stream, every)
+		if err != nil {
+			return upstreamRequest{}, hostHTTPResponse{}, &classifiedError{Code: "request_scoped", HTTPStatus: http.StatusBadRequest, Message: err.Error()}
+		}
+		body, trimmed := trimAttachmentsForBudget(flavor, prepared.Body, currentPluginConfig().MaxBodyBytes)
+		prepared.Body = body
+		attemptBetas := betas
+		if prepared.FastBeta {
+			attemptBetas = appendAnthropicBeta(attemptBetas, anthropicFastModeBeta)
+		}
+		headers := buildUpstreamHeaders(flavor, provider, creds, sessionID, stream, attemptBetas)
+		prepared, resp, rejection := sendInference(flavor, prepared, headers, url, trimmed, send)
+		refused := contentRefused(resp.StatusCode, resp.Body)
+		if every && !refused && resp.StatusCode >= 200 && resp.StatusCode != http.StatusUnauthorized && resp.StatusCode < http.StatusInternalServerError {
+			rememberRenameInFull(toolSet)
+		}
+		if rejection == nil {
+			return prepared, resp, nil
+		}
+		// Factory's list of tool names it refuses grows without notice: refused
+		// with tools declared, the request goes once more with each tool
+		// renamed. Refused again, it is what the request says.
+		if !refused || every || toolSet == "" {
+			return prepared, resp, rejection
+		}
+		every = true
+	}
 }
 
 func sendInference(flavor string, prepared upstreamRequest, headers http.Header, url string, trimmed int,
@@ -688,7 +718,7 @@ func sendInference(flavor string, prepared upstreamRequest, headers http.Header,
 	}
 }
 
-func relayHostHTTPStream(httpStreamID, pluginStreamID string, rewriter *schemaStream, translator *streamTranslator) {
+func relayHostHTTPStream(httpStreamID, pluginStreamID string, schema *schemaStream, names *nameStream, translator *streamTranslator) {
 	var streamErr string
 	var pending []byte
 	emitLine := func(line []byte) error {
@@ -706,10 +736,7 @@ func relayHostHTTPStream(httpStreamID, pluginStreamID string, rewriter *schemaSt
 		return nil
 	}
 	emit := func(line []byte) error {
-		if rewriter == nil {
-			return emitTranslated(line)
-		}
-		for _, out := range rewriter.line(line) {
+		for _, out := range rewriteStreamLine(schema, names, line) {
 			if errEmit := emitTranslated(out); errEmit != nil {
 				return errEmit
 			}

@@ -176,7 +176,7 @@ func TestWrapAnthropicToolsRecursiveAnchorRefused(t *testing.T) {
 	}
 	for _, raw := range cases {
 		requireJSON(t, raw)
-		prepared, err := prepareUpstreamBody("anthropic", []byte(raw), "claude-opus-5-5", false)
+		prepared, err := prepareUpstreamBody("anthropic", []byte(raw), "claude-opus-5-5", false, false)
 		if !errors.Is(err, errRecursiveToolSchema) {
 			t.Errorf("%s: no error for a recursive schema", raw)
 		}

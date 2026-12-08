@@ -32,7 +32,7 @@ func TestGeminiOrderedBodyAndNoSampling(t *testing.T) {
 		"contents":[{"role":"user","parts":[{"text":"hello"}]}]
 	}`)
 
-	prepared, err := prepareUpstreamBody("gemini", raw, "gemini-4-neon", true)
+	prepared, err := prepareUpstreamBody("gemini", raw, "gemini-4-neon", true, false)
 	if err != nil {
 		t.Fatalf("prepareUpstreamBody(gemini) failed: %v", err)
 	}
@@ -63,7 +63,7 @@ func TestGeminiOrderedBodyAndNoSampling(t *testing.T) {
 
 func TestFastModeAndOpenAISamplingStrip(t *testing.T) {
 	// Anthropic Fast Mode model sets speed="fast" and FastBeta=true.
-	anth, err := prepareUpstreamBody("anthropic", []byte(`{"messages":[{"role":"user","content":"hi"}]}`), "claude-opus-5-5-fast", true)
+	anth, err := prepareUpstreamBody("anthropic", []byte(`{"messages":[{"role":"user","content":"hi"}]}`), "claude-opus-5-5-fast", true, false)
 	if err != nil {
 		t.Fatalf("anthropic fast prepare: %v", err)
 	}
@@ -75,7 +75,7 @@ func TestFastModeAndOpenAISamplingStrip(t *testing.T) {
 	}
 
 	// OpenAI Responses Fast Mode sets service_tier="priority" and strips temperature/top_p.
-	resp, err := prepareUpstreamBody("responses", []byte(`{"temperature":0.5,"top_p":0.9,"input":[{"role":"user","content":"hi"}]}`), "gpt-6.2-sol-fast", true)
+	resp, err := prepareUpstreamBody("responses", []byte(`{"temperature":0.5,"top_p":0.9,"input":[{"role":"user","content":"hi"}]}`), "gpt-6.2-sol-fast", true, false)
 	if err != nil {
 		t.Fatalf("responses fast prepare: %v", err)
 	}

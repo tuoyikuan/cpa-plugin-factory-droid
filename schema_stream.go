@@ -26,7 +26,21 @@ func schemaDataLine(payload []byte) []byte {
 	return append(append([]byte("data: "), payload...), '\n')
 }
 
+// rewriteStreamLine turns one upstream SSE line into the lines the caller
+// receives: a wrapped tool's arguments come back unwrapped, and the caller's own
+// tool names are restored.
+func rewriteStreamLine(schema *schemaStream, names *nameStream, line []byte) [][]byte {
+	var out [][]byte
+	for _, unwrapped := range schema.line(line) {
+		out = append(out, names.line(unwrapped)...)
+	}
+	return out
+}
+
 func (r *schemaStream) line(line []byte) [][]byte {
+	if r == nil {
+		return [][]byte{line}
+	}
 	if strings.HasPrefix(string(line), "event: content_block_delta") || strings.HasPrefix(string(line), "event: content_block_stop") {
 		if r.event != nil {
 			previous := r.event

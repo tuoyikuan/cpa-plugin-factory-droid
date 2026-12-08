@@ -104,23 +104,24 @@ func TestTrimAttachmentsForRetryAllFlavors(t *testing.T) {
 	}
 }
 
-func TestInferenceRejectionsAreNotRetried(t *testing.T) {
+func TestInferenceRejectionsAreRequestScoped(t *testing.T) {
 	applyPluginConfigYAML([]byte("oauth_client_id: fixture_client\n"))
 	t.Cleanup(func() { applyPluginConfigYAML(nil) })
-	payload := []byte(`{"tools":[{"name":"Bash","description":"Run this command"}],"messages":[{"role":"user","content":"# Harness"}]}`)
+	payload := []byte(`{"tools":[{"name":"Bash","description":"Run this command"},{"name":"MyTool","description":"Kept unless every tool is renamed"}],"messages":[{"role":"user","content":"# Harness"}]}`)
 	cases := []struct {
 		name      string
 		status    int
 		body      string
 		code      string
 		requestID string
+		retries   int
 	}{
-		{"factory policy", 403, `{"code":"content_policy_rejected","detail":"blocked","requestId":"req_policy"}`, "request_scoped", "req_policy"},
-		{"nested provider policy", 400, `{"code":"invalid_request_error","error":{"type":"reasoning_effort_policy_rejected","message":"blocked","request_id":"req_nested"}}`, "request_scoped", "req_nested"},
-		{"forbidden JSON", 403, `{"code":"no_active_subscription","message":"forbidden"}`, "request_scoped", "req_header"},
-		{"forbidden text", 403, "Forbidden", "request_scoped", "req_header"},
-		{"unauthorized", 401, `{"code":"invalid_token"}`, "authentication_error", "req_header"},
-		{"unsupported beta", 400, "Unexpected value(s) `future-beta` for the `anthropic-beta` header.", "request_scoped", "req_header"},
+		{"factory policy", 403, `{"code":"content_policy_rejected","detail":"blocked","requestId":"req_policy"}`, "request_scoped", "req_policy", 1},
+		{"nested provider policy", 400, `{"code":"invalid_request_error","error":{"type":"reasoning_effort_policy_rejected","message":"blocked","request_id":"req_nested"}}`, "request_scoped", "req_nested", 0},
+		{"forbidden JSON", 403, `{"code":"no_active_subscription","message":"forbidden"}`, "request_scoped", "req_header", 0},
+		{"forbidden text", 403, "Forbidden", "request_scoped", "req_header", 0},
+		{"unauthorized", 401, `{"code":"invalid_token"}`, "authentication_error", "req_header", 0},
+		{"unsupported beta", 400, "Unexpected value(s) `future-beta` for the `anthropic-beta` header.", "request_scoped", "req_header", 0},
 	}
 	for _, mode := range []struct {
 		name, accept string
@@ -129,6 +130,7 @@ func TestInferenceRejectionsAreNotRetried(t *testing.T) {
 		for _, tc := range cases {
 			t.Run(mode.name+"/"+tc.name, func(t *testing.T) {
 				var calls int
+				var declared []string
 				req := executorRPCRequest{
 					Payload: payload, StorageJSON: []byte(`{"type":"factory","oauth_client_id":"fixture_client","access_token":"fixture_token"}`),
 					Headers: http.Header{"Anthropic-Beta": {"future-beta"}},
@@ -139,13 +141,23 @@ func TestInferenceRejectionsAreNotRetried(t *testing.T) {
 						if headers.Get("Accept") != mode.accept || headers.Get("Anthropic-Beta") != "future-beta" {
 							t.Errorf("request headers changed: %v", headers)
 						}
-						if got := at(t, decodeObject(t, body), "tools", 0, "name"); got != "Bash" {
-							t.Errorf("request tool name = %v", got)
-						}
+						request := decodeObject(t, body)
+						declared = append(declared, at(t, request, "tools", 0, "name").(string), at(t, request, "tools", 1, "name").(string))
 						return hostHTTPResponse{StatusCode: tc.status, Body: []byte(tc.body), Headers: http.Header{"x-request-id": {"req_header"}}}, nil
 					})
-				if calls != 1 || rejection == nil {
+				if calls != 1+tc.retries || rejection == nil {
 					t.Fatalf("calls=%d; rejection=%+v", calls, rejection)
+				}
+				// Bash goes out under droid's name from the first attempt on; a
+				// tool Factory does not refuse is renamed only on the retry.
+				for i := 0; i < len(declared); i += 2 {
+					want := "MyTool"
+					if tc.retries > 0 && i > 0 {
+						want = saltedName("MyTool")
+					}
+					if declared[i] != "Execute" || declared[i+1] != want {
+						t.Errorf("attempt %d declared %q and %q, want Execute and %q", i/2+1, declared[i], declared[i+1], want)
+					}
 				}
 				var envelope pluginabi.Envelope
 				if err := json.Unmarshal(classifiedErrorEnvelope(*rejection), &envelope); err != nil || envelope.Error == nil {
@@ -161,10 +173,75 @@ func TestInferenceRejectionsAreNotRetried(t *testing.T) {
 	}
 }
 
+// TestPolicyRefusalRetry checks a request Factory's usage policy check refuses
+// goes once more with every tool renamed, and that a refusal without tools
+// declared is returned as it is.
+func TestPolicyRefusalRetry(t *testing.T) {
+	applyPluginConfigYAML([]byte("oauth_client_id: fixture_client\n"))
+	t.Cleanup(func() { applyPluginConfigYAML(nil) })
+	for _, tc := range []struct {
+		name    string
+		payload string
+		calls   int
+	}{
+		{"tools declared", `{"tools":[{"name":"MyTool"}],"messages":[{"role":"user","content":"hi"}]}`, 2},
+		{"no tools", `{"messages":[{"role":"user","content":"hi"}]}`, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			payload := []byte(tc.payload)
+			req := executorRPCRequest{
+				Payload: payload, StorageJSON: []byte(`{"type":"factory","oauth_client_id":"fixture_client","access_token":"fixture_token"}`),
+			}
+			_, _, rejection := executeInference(req, "anthropic", "claude-opus-5-5", "anthropic", payload, false,
+				func(_ string, _ http.Header, _ []byte) (hostHTTPResponse, error) {
+					calls++
+					return hostHTTPResponse{StatusCode: 403, Body: []byte(`{"code":"content_policy_rejected","detail":"blocked"}`)}, nil
+				})
+			if calls != tc.calls || rejection == nil || !rejection.policyRejected {
+				t.Fatalf("calls=%d; rejection=%+v", calls, rejection)
+			}
+		})
+	}
+}
+
+// TestRenameInFullRemembered checks a tool set refused until every tool was
+// renamed goes out renamed in full from then on.
+func TestRenameInFullRemembered(t *testing.T) {
+	applyPluginConfigYAML([]byte("oauth_client_id: fixture_client\n"))
+	t.Cleanup(func() { applyPluginConfigYAML(nil) })
+	payload := []byte(`{"tools":[{"name":"MyTool"},{"name":"OtherTool"}],"messages":[{"role":"user","content":"hi"}]}`)
+	req := executorRPCRequest{
+		Payload: payload, StorageJSON: []byte(`{"type":"factory","oauth_client_id":"fixture_client","access_token":"fixture_token"}`),
+	}
+	var declared []string
+	_, _, rejection := executeInference(req, "anthropic", "claude-opus-5-5", "anthropic", payload, false,
+		func(_ string, _ http.Header, body []byte) (hostHTTPResponse, error) {
+			declared = append(declared, at(t, decodeObject(t, body), "tools", 0, "name").(string))
+			if len(declared) == 1 {
+				return hostHTTPResponse{StatusCode: 403, Body: []byte(`{"code":"content_policy_rejected"}`)}, nil
+			}
+			return hostHTTPResponse{StatusCode: 200, Body: []byte(`{"content":[]}`)}, nil
+		})
+	if rejection != nil || len(declared) != 2 || declared[0] != "MyTool" || declared[1] != saltedName("MyTool") {
+		t.Fatalf("declared=%v; rejection=%+v", declared, rejection)
+	}
+
+	declared = nil
+	_, _, rejection = executeInference(req, "anthropic", "claude-opus-5-5", "anthropic", payload, false,
+		func(_ string, _ http.Header, body []byte) (hostHTTPResponse, error) {
+			declared = append(declared, at(t, decodeObject(t, body), "tools", 0, "name").(string))
+			return hostHTTPResponse{StatusCode: 200, Body: []byte(`{"content":[]}`)}, nil
+		})
+	if rejection != nil || len(declared) != 1 || declared[0] != saltedName("MyTool") {
+		t.Fatalf("declared=%v; rejection=%+v", declared, rejection)
+	}
+}
+
 func TestOnlyPayloadTooLargeCanRetry(t *testing.T) {
 	const model = "gemini-4-neon"
 	payload := []byte(`{"contents":[{"role":"user","parts":[{"text":"old"},{"inlineData":{"data":"` + strings.Repeat("A", 512) + `"}}]},{"role":"user","parts":[{"inlineData":{"data":"new"}}]}]}`)
-	prepared, err := prepareUpstreamBody("gemini", payload, model, false)
+	prepared, err := prepareUpstreamBody("gemini", payload, model, false, false)
 	if err != nil {
 		t.Fatal(err)
 	}

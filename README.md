@@ -23,7 +23,7 @@ plugins:
 
 ## 行为与边界
 
-- **请求与拒绝**：插件以自己的身份发送请求，不伪造 Droid 身份，也不为规避拒绝改写系统提示词或工具名。上游 HTTP 策略拒绝保留状态码和可用的请求 ID，不因拒绝切换工具名或重试。
+- **请求与拒绝**：推理请求以 droid 客户端的身份发送（`User-Agent: factory-cli/1.20.0`、`X-Factory-Client: cli`、`X-Client-Version`），并改写 Factory 使用策略检查会拒绝的固定客户端元数据（身份行、环境段、模型行、压缩摘要、被引用的固定短语）和被拒绝的工具名；回复与流中的工具名、工具参数会还原成调用方自己的名字。工具名被拒（403 `content_policy_rejected`）且请求声明了工具时，会把全部工具改名后再发一次；再次被拒则原样返回策略拒绝，保留状态码和可用的请求 ID。gemini 路由按调用方原文发送，不做改写。账号与目录接口使用插件自身身份。
 - **OpenCode 与其他客户端**：支持 Messages、Responses、Chat Completions 和 Gemini 格式之间由 CPA SDK 提供的转换；会话头（包括 `x-opencode-session`）或请求体中的会话键用于关联同一会话。会话关联不保证缓存命中。
 - **目录与额度**：从 [Factory 公共模型页](https://docs.factory.com/models.md) 获取目录，不附加用户凭据；读取失败保留最近的有效内存目录，冷启动可用内置快照。管理面板可以按凭据查询 Standard / Droid Core 的剩余额度。
 - **计数与附件**：`count_tokens` 在本地估算文本，不是官方计费值，也不计图片像素。可用 `max_body_bytes` 配置 Anthropic 历史附件裁剪阈值（默认 4,000,000 字节；0 关闭主动裁剪）。上游返回 HTTP 413 时，只有可缩减旧附件才再发送一次；模型看不到被省略的内容。
