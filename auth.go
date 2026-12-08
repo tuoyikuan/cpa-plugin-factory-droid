@@ -97,6 +97,7 @@ type resolvedCreds struct {
 	BearerToken string
 	OrgID       string
 	BaseURL     string
+	ProxyURL    string
 	IsAPIKey    bool
 	ExpiresAt   time.Time
 }
@@ -308,7 +309,7 @@ func fetchFactoryBillingLimits(hostCallbackID string, creds resolvedCreds) (*fac
 		orgID = ""
 	}
 	headers := factoryAccountHeaders(creds.BearerToken, orgID)
-	resp, err := hostHTTPDo(hostCallbackID, http.MethodGet, factoryBillingLimitsEndpoint, headers, nil)
+	resp, err := credentialHTTPDo(hostCallbackID, creds.ProxyURL, http.MethodGet, factoryBillingLimitsEndpoint, headers, nil)
 	if err != nil {
 		return nil, fmt.Errorf("factory: billing limits request failed: %w", err)
 	}
@@ -322,7 +323,7 @@ func fetchFactoryBillingLimits(hostCallbackID string, creds resolvedCreds) (*fac
 	return &limits, nil
 }
 
-func workosRefreshTokens(hostCallbackID, clientID, refreshToken string) (newAccess, newRefresh string, err error) {
+func workosRefreshTokens(hostCallbackID, clientID, refreshToken, proxyURL string) (newAccess, newRefresh string, err error) {
 	form := url.Values{
 		"grant_type":    {"refresh_token"},
 		"refresh_token": {refreshToken},
@@ -333,7 +334,7 @@ func workosRefreshTokens(hostCallbackID, clientID, refreshToken string) (newAcce
 		"Accept":       {"application/json"},
 		"User-Agent":   {pluginUserAgent()},
 	}
-	resp, err := hostHTTPDo(hostCallbackID, http.MethodPost, workosAuthEndpoint, headers, []byte(form.Encode()))
+	resp, err := credentialHTTPDo(hostCallbackID, proxyURL, http.MethodPost, workosAuthEndpoint, headers, []byte(form.Encode()))
 	if err != nil {
 		return "", "", fmt.Errorf("factory: workos refresh request failed: %w", err)
 	}
@@ -358,6 +359,7 @@ func tokenCacheKey(clientID, token string) [sha256.Size]byte {
 }
 
 func resolveCredentials(authCfg factoryAuthFile, hostCallbackID string) (resolvedCreds, *factoryAuthFile, error) {
+	proxyURL := strings.TrimSpace(authCfg.ProxyURL)
 	if key := strings.TrimSpace(authCfg.APIKey); key != "" {
 		if !strings.HasPrefix(key, "fk-") || len(key) <= len("fk-") {
 			return resolvedCreds{}, nil, errors.New("factory: api_key must be an fk- API key")
@@ -365,6 +367,7 @@ func resolveCredentials(authCfg factoryAuthFile, hostCallbackID string) (resolve
 		return resolvedCreds{
 			BearerToken: key,
 			BaseURL:     normalizeFactoryBaseURL(authCfg.BaseURL),
+			ProxyURL:    proxyURL,
 			IsAPIKey:    true,
 			ExpiresAt:   time.Now().UTC().Add(365 * 24 * time.Hour),
 		}, nil, nil
@@ -403,7 +406,7 @@ func resolveCredentials(authCfg factoryAuthFile, hostCallbackID string) (resolve
 	var updatedCfg *factoryAuthFile
 	now := time.Now().UTC()
 	if (token == "" || (!exp.IsZero() && !now.Add(tokenRefreshSkewWindow).Before(exp))) && refreshToken != "" {
-		newAccess, newRefresh, errRefresh := workosRefreshTokens(hostCallbackID, clientID, refreshToken)
+		newAccess, newRefresh, errRefresh := workosRefreshTokens(hostCallbackID, clientID, refreshToken, proxyURL)
 		if errRefresh != nil {
 			return resolvedCreds{}, nil, errRefresh
 		}
@@ -434,6 +437,7 @@ func resolveCredentials(authCfg factoryAuthFile, hostCallbackID string) (resolve
 		BearerToken: token,
 		OrgID:       orgID,
 		BaseURL:     normalizeFactoryBaseURL(authCfg.BaseURL),
+		ProxyURL:    proxyURL,
 		ExpiresAt:   exp,
 	}, updatedCfg, nil
 }

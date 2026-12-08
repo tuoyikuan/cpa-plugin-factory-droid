@@ -548,9 +548,10 @@ func handleExecute(reqBytes []byte) ([]byte, bool) {
 	if errTrans != nil {
 		return errorEnvelope("request_scoped", errTrans.Error(), http.StatusBadRequest), false
 	}
+	proxyURL := strings.TrimSpace(parseAuthCfgFromExec(req).ProxyURL)
 	prepared, resp, rejection := executeInference(req, flavor, upstreamModel, apiProvider, translatedPayload, false,
 		func(url string, headers http.Header, body []byte) (hostHTTPResponse, error) {
-			return hostHTTPDo(req.HostCallbackID, http.MethodPost, url, headers, body)
+			return credentialHTTPDo(req.HostCallbackID, proxyURL, http.MethodPost, url, headers, body)
 		})
 	if rejection != nil {
 		return classifiedErrorEnvelope(*rejection), false
@@ -585,19 +586,23 @@ func handleExecuteStream(reqBytes []byte) ([]byte, bool) {
 	if errTrans != nil {
 		return errorEnvelope("request_scoped", errTrans.Error(), http.StatusBadRequest), false
 	}
-	var streamID string
+	proxyURL := strings.TrimSpace(parseAuthCfgFromExec(req).ProxyURL)
+	var streamSrc httpStreamSource
 	prepared, _, rejection := executeInference(req, flavor, upstreamModel, apiProvider, translatedPayload, true,
 		func(url string, headers http.Header, body []byte) (hostHTTPResponse, error) {
-			resp, err := hostHTTPDoStream(req.HostCallbackID, http.MethodPost, url, headers, body)
+			status, respHeaders, src, err := credentialHTTPDoStream(req.HostCallbackID, proxyURL, http.MethodPost, url, headers, body)
 			if err != nil {
 				return hostHTTPResponse{}, err
 			}
-			streamID = resp.StreamID
-			result := hostHTTPResponse{StatusCode: resp.StatusCode, Headers: resp.Headers}
-			if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-				result.Body = drainHostHTTPStream(streamID, 64*1024)
-				_ = hostHTTPStreamClose(streamID)
+			result := hostHTTPResponse{StatusCode: status, Headers: respHeaders}
+			if status < 200 || status >= 300 {
+				result.Body = drainHTTPStream(src, 64*1024)
+				if src.close != nil {
+					_ = src.close()
+				}
+				return result, nil
 			}
+			streamSrc = src
 			return result, nil
 		})
 	if rejection != nil {
@@ -616,7 +621,7 @@ func handleExecuteStream(reqBytes []byte) ([]byte, bool) {
 	if needsRespTranslation {
 		translator = newStreamTranslator(clientFormat, flavor, req.Model, req.Payload, prepared.Body)
 	}
-	go relayHostHTTPStream(streamID, req.StreamID, schema, names, translator)
+	go relayHTTPStream(streamSrc, req.StreamID, schema, names, translator)
 
 	return okEnvelope(map[string]any{
 		"headers": http.Header{"Content-Type": {"text/event-stream"}},
@@ -713,9 +718,14 @@ func sendInference(flavor string, prepared upstreamRequest, headers http.Header,
 	}
 }
 
-func relayHostHTTPStream(httpStreamID, pluginStreamID string, schema *schemaStream, names *nameStream, translator *streamTranslator) {
+func relayHTTPStream(src httpStreamSource, pluginStreamID string, schema *schemaStream, names *nameStream, translator *streamTranslator) {
 	var streamErr string
 	var pending []byte
+	closeSource := func() {
+		if src.close != nil {
+			_ = src.close()
+		}
+	}
 	emitLine := func(line []byte) error {
 		return hostStreamEmit(pluginStreamID, line)
 	}
@@ -739,7 +749,11 @@ func relayHostHTTPStream(httpStreamID, pluginStreamID string, schema *schemaStre
 		return nil
 	}
 	for {
-		chunk, err := hostHTTPStreamRead(httpStreamID)
+		if src.read == nil {
+			streamErr = "upstream stream reader is nil"
+			break
+		}
+		chunk, err := src.read()
 		if err != nil {
 			streamErr = err.Error()
 			break
@@ -764,7 +778,7 @@ func relayHostHTTPStream(httpStreamID, pluginStreamID string, schema *schemaStre
 				}
 				pending = pending[idx+1:]
 				if errEmit := emit(line); errEmit != nil {
-					_ = hostHTTPStreamClose(httpStreamID)
+					closeSource()
 					_ = hostStreamClose(pluginStreamID, "")
 					return
 				}
@@ -787,17 +801,17 @@ func relayHostHTTPStream(httpStreamID, pluginStreamID string, schema *schemaStre
 			break
 		}
 	}
-	_ = hostHTTPStreamClose(httpStreamID)
+	closeSource()
 	_ = hostStreamClose(pluginStreamID, streamErr)
 }
 
-func drainHostHTTPStream(httpStreamID string, maxBytes int) []byte {
-	if httpStreamID == "" {
+func drainHTTPStream(src httpStreamSource, maxBytes int) []byte {
+	if src.read == nil {
 		return nil
 	}
 	var buf bytes.Buffer
 	for buf.Len() < maxBytes {
-		chunk, err := hostHTTPStreamRead(httpStreamID)
+		chunk, err := src.read()
 		if err != nil {
 			break
 		}
